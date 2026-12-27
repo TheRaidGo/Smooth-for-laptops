@@ -228,6 +228,9 @@ pub struct Bar {
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
+    /// One-time migration that gave older configurations the corner Show Desktop button.
+    #[serde(default)]
+    pub show_desktop_added: bool,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
     /// Persistent notification icon identities, in the order they were pinned.
@@ -372,7 +375,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai, ShowDesktop],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -389,6 +392,7 @@ impl Default for Bar {
             low_battery_off: BTreeMap::new(),
             pins: None,
             hidden_apps: vec![],
+            show_desktop_added: true,
             icons: BTreeMap::new(),
             start_pins: None,
             tray_pins: vec![],
@@ -491,6 +495,12 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
+        if !self.bar.show_desktop_added {
+            self.bar.show_desktop_added = true;
+            if !self.bar.order.contains(&Island::ShowDesktop) {
+                self.bar.order.push(Island::ShowDesktop);
+            }
+        }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
@@ -542,9 +552,19 @@ mod tests {
         c.bar.pins = Some(vec!["a".into()]);
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
+        c.bar.order.retain(|i| *i != Island::ShowDesktop);
         assert!(!c.bar.order.contains(&Island::ShowDesktop));
         c.bar.order.push(Island::ShowDesktop);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn old_configs_get_the_show_desktop_corner_once() {
+        let mut c = Config::parse("[bar]\norder = [\"status\", \"pill\", \"apps\"]");
+        assert!(c.bar.order.contains(&Island::ShowDesktop));
+        c.bar.order.retain(|i| *i != Island::ShowDesktop);
+        let saved = toml::to_string_pretty(&c).unwrap();
+        assert!(!Config::parse(&saved).bar.order.contains(&Island::ShowDesktop));
     }
 
     #[test]
