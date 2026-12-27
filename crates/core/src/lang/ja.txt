@@ -170,6 +170,7 @@ Optimized charging = 最適化された充電
 Plugged in = 電源に接続中
 On battery = バッテリー駆動中
 Mode = モード
+Switches power plans = 電源プランを切り替えます
 Plan = プラン
 Power settings = 電源の設定
 Battery saver = バッテリー節約機能

@@ -171,6 +171,7 @@ Optimized charging = Carregamento otimizado
 Plugged in = Na tomada
 On battery = Na bateria
 Mode = Modo
+Switches power plans = Alterna o plano de energia
 Plan = Plano
 Power settings = Configurações de energia
 Battery saver = Economia de bateria

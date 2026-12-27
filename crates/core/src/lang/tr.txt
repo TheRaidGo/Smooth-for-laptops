@@ -170,6 +170,7 @@ Optimized charging = Optimize edilmiş şarj
 Plugged in = Prize takılı
 On battery = Pilde
 Mode = Mod
+Switches power plans = Güç planını değiştirir
 Plan = Plan
 Power settings = Güç ayarları
 Battery saver = Pil tasarrufu

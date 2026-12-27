@@ -170,6 +170,7 @@ Optimized charging = 优化充电
 Plugged in = 已接通电源
 On battery = 使用电池
 Mode = 模式
+Switches power plans = 切换电源计划
 Plan = 电源计划
 Power settings = 电源设置
 Battery saver = 节电模式
