@@ -46,11 +46,15 @@ pub fn saver() -> bool {
     unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.SystemStatusFlag == 1
 }
 
+/// The three power modes a Surface offers in Windows Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    Efficiency,
-    Balanced,
-    Performance,
+    /// "Рекомендовано": the stock Balanced plan with its neutral overlay.
+    Recommended,
+    /// "Улучшенная производительность": High Performance Overlay.
+    Better,
+    /// "Оптимальная производительность": Max Performance Overlay.
+    Best,
 }
 const EFFICIENCY: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
 const BETTER: GUID = GUID::from_u128(0x3af9b8d9_7c97_431d_ad78_34a8bfea439f);
@@ -73,9 +77,9 @@ fn set_overlay(m: Mode) -> bool {
         let Some(f) = powrprof(s!("PowerSetActiveOverlayScheme")) else { return false };
         let f: unsafe extern "system" fn(*const GUID) -> u32 = std::mem::transmute(f);
         f(&match m {
-            Mode::Efficiency => EFFICIENCY,
-            Mode::Balanced => GUID::zeroed(),
-            Mode::Performance => BEST,
+            Mode::Recommended => GUID::zeroed(),
+            Mode::Better => BETTER,
+            Mode::Best => BEST,
         }) == 0
     }
 }
@@ -149,26 +153,29 @@ pub struct Plan {
     pub active: bool,
     /// Windows calls this the power scheme personality, independent of its display name.
     pub kind: Option<Mode>,
+    /// High performance and Power saver are fixed plans: they ignore the overlay slider.
+    pub fixed: bool,
 }
 impl Plan {
     pub fn fixed(&self) -> bool {
-        matches!(self.kind, Some(Mode::Efficiency | Mode::Performance))
+        self.fixed
     }
 }
 
-fn personality(g: GUID) -> Option<Mode> {
+/// The standard plan kind and whether it ignores the overlay slider.
+fn personality(g: GUID) -> Option<(Mode, bool)> {
     match g {
-        GUID_MIN_POWER_SAVINGS => Some(Mode::Performance),
-        GUID_MAX_POWER_SAVINGS => Some(Mode::Efficiency),
-        GUID_TYPICAL_POWER_SAVINGS => Some(Mode::Balanced),
+        GUID_MIN_POWER_SAVINGS => Some((Mode::Best, true)),
+        GUID_MAX_POWER_SAVINGS => Some((Mode::Recommended, true)),
+        GUID_TYPICAL_POWER_SAVINGS => Some((Mode::Recommended, false)),
         _ => {
             // Custom and OEM plans can inherit any of the three standard types.
             let mut index = 0;
             let ok = unsafe { PowerReadACValueIndex(None, Some(&g), Some(&NO_SUBGROUP_GUID), Some(&GUID_POWERSCHEME_PERSONALITY), &mut index) }.is_ok();
             match (ok, index) {
-                (true, 0) => Some(Mode::Efficiency),
-                (true, 1) => Some(Mode::Performance),
-                (true, 2) => Some(Mode::Balanced),
+                (true, 0) => Some((Mode::Recommended, true)),
+                (true, 1) => Some((Mode::Best, true)),
+                (true, 2) => Some((Mode::Recommended, false)),
                 _ => None,
             }
         }
@@ -176,25 +183,29 @@ fn personality(g: GUID) -> Option<Mode> {
 }
 
 /// High performance and Power saver bypass the Windows slider. Both can
-/// report a zero overlay, which only means Balanced on a Balanced plan.
-fn resolve(kind: Option<Mode>, get_overlay: impl FnOnce() -> Option<GUID>) -> Option<Mode> {
-    match kind {
-        Some(Mode::Performance | Mode::Efficiency) => kind,
-        _ => match get_overlay()? {
-            EFFICIENCY => Some(Mode::Efficiency),
-            BEST | BETTER => Some(Mode::Performance),
-            g if g == GUID::zeroed() => kind,
-            _ => None,
-        },
+/// report a zero overlay, which only means Recommended on a Balanced plan.
+fn resolve(kind: Option<Mode>, fixed: bool, get_overlay: impl FnOnce() -> Option<GUID>) -> Option<Mode> {
+    if fixed {
+        return kind;
+    }
+    match get_overlay()? {
+        // Surface does not offer the efficiency overlay as a separate choice; show its closest mode.
+        EFFICIENCY => Some(Mode::Recommended),
+        BETTER => Some(Mode::Better),
+        BEST => Some(Mode::Best),
+        g if g == GUID::zeroed() => kind,
+        _ => None,
     }
 }
 
 pub fn mode() -> Option<Mode> {
-    resolve(personality(active_scheme()?), overlay)
+    let (kind, fixed) = personality(active_scheme()?)?;
+    resolve(Some(kind), fixed, overlay)
 }
 
 pub fn mode_for(plans: &[Plan]) -> Option<Mode> {
-    resolve(plans.iter().find(|p| p.active)?.kind, overlay)
+    let p = plans.iter().find(|p| p.active)?;
+    resolve(p.kind, p.fixed, overlay)
 }
 
 pub fn plans() -> Vec<Plan> {
@@ -208,7 +219,11 @@ pub fn plans() -> Vec<Plan> {
             }
             let (mut b, mut n) = ([0u16; 256], 512u32);
             if PowerReadFriendlyName(None, Some(&g), None, None, Some(b.as_mut_ptr() as _), &mut n).is_ok() {
-                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: Some(g) == active, kind: personality(g) });
+                let (kind, fixed) = match personality(g) {
+                    Some((kind, fixed)) => (Some(kind), fixed),
+                    None => (None, false),
+                };
+                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: Some(g) == active, kind, fixed });
             }
         }
         out
@@ -263,13 +278,16 @@ pub fn schemes(post: Post<(Option<Mode>, Vec<Plan>)>, failed: Post<()>) -> Sende
     tx
 }
 
-/// A fixed plan ignores overlay writes. Prefer its matching Windows plan;
-/// if that plan is absent, use the slider on the stock Balanced plan.
+/// Surface's three modes are overlays on the stock Balanced plan. Use it even if a fixed
+/// plan is active; only fall back to the nearest installed plan when Balanced is absent.
 fn target_plan(plans: &[Plan], m: Mode) -> Option<u128> {
+    let typical = GUID_TYPICAL_POWER_SAVINGS.to_u128();
+    if plans.iter().any(|p| p.id == typical) {
+        return Some(typical);
+    }
     let id = match m {
-        Mode::Efficiency => GUID_MAX_POWER_SAVINGS,
-        Mode::Performance => GUID_MIN_POWER_SAVINGS,
-        Mode::Balanced => GUID_TYPICAL_POWER_SAVINGS,
+        Mode::Best => GUID_MIN_POWER_SAVINGS,
+        Mode::Recommended | Mode::Better => GUID_MAX_POWER_SAVINGS,
     };
     [id, GUID_TYPICAL_POWER_SAVINGS].into_iter().map(|g| g.to_u128()).find(|id| plans.iter().any(|p| p.id == *id))
 }
@@ -282,16 +300,13 @@ pub fn set_mode(m: Mode, plans: &[Plan]) -> bool {
     if !active.fixed() {
         return set_overlay(m);
     }
-    if active.kind == Some(m) {
-        return true;
-    }
     let Some(id) = target_plan(plans, m) else { return false };
     if !set_plan(id) || active_scheme().map(|g| g.to_u128()) != Some(id) {
         return false;
     }
-    // Selecting Balanced from Mode explicitly requests its neutral slider.
-    // Selecting it from Plan leaves Windows' remembered slider alone.
-    if id == GUID_TYPICAL_POWER_SAVINGS.to_u128() && mode() != Some(m) && !set_overlay(m) {
+    // The Balanced plan follows the overlay; a fixed fallback plan already means the closest mode.
+    let fixed = plans.iter().find(|p| p.id == id).is_some_and(|p| p.fixed());
+    if !fixed && !set_overlay(m) {
         if active_scheme() == Some(GUID_TYPICAL_POWER_SAVINGS) {
             let _ = set_plan(active.id);
         }
@@ -599,16 +614,20 @@ mod tests {
         assert_eq!(saver_targets(&mut ac_saved, false, Some(100), Some(100), Some(bat(true, true, 80))), (20, Some(50)));
     }
     fn plan(id: GUID, active: bool) -> Plan {
-        Plan { id: id.to_u128(), name: "Renamed plan".into(), active, kind: personality(id) }
+        let (kind, fixed) = match personality(id) {
+            Some((kind, fixed)) => (Some(kind), fixed),
+            None => (None, false),
+        };
+        Plan { id: id.to_u128(), name: "Renamed plan".into(), active, kind, fixed }
     }
 
     #[test]
     fn fixed_power_plans_do_not_report_balanced_for_a_zero_overlay() {
-        for (id, expected) in [(GUID_MIN_POWER_SAVINGS, Mode::Performance), (GUID_MAX_POWER_SAVINGS, Mode::Efficiency)] {
+        for (id, expected) in [(GUID_MIN_POWER_SAVINGS, Mode::Best), (GUID_MAX_POWER_SAVINGS, Mode::Recommended)] {
             let p = plan(id, true);
             assert!(p.fixed());
-            assert_eq!(resolve(p.kind, || Some(GUID::zeroed())), Some(expected));
-            assert_eq!(resolve(p.kind, || panic!("fixed plans bypass the slider")), Some(expected));
+            assert_eq!(resolve(p.kind, p.fixed, || Some(GUID::zeroed())), Some(expected));
+            assert_eq!(resolve(p.kind, p.fixed, || panic!("fixed plans bypass the slider")), Some(expected));
             assert_eq!(mode_for(&[plan(GUID_TYPICAL_POWER_SAVINGS, false), p]), Some(expected));
         }
     }
@@ -617,23 +636,29 @@ mod tests {
     fn balanced_plans_follow_the_slider_and_unknown_modes_stay_unselected() {
         let p = plan(GUID_TYPICAL_POWER_SAVINGS, true);
         assert!(!p.fixed());
-        for (id, expected) in [(GUID::zeroed(), Mode::Balanced), (EFFICIENCY, Mode::Efficiency), (BETTER, Mode::Performance), (BEST, Mode::Performance)] {
-            assert_eq!(resolve(p.kind, || Some(id)), Some(expected));
+        for (id, expected) in [
+            (GUID::zeroed(), Mode::Recommended),
+            (EFFICIENCY, Mode::Recommended),
+            (BETTER, Mode::Better),
+            (BEST, Mode::Best),
+        ] {
+            assert_eq!(resolve(p.kind, p.fixed, || Some(id)), Some(expected));
         }
-        assert_eq!(resolve(p.kind, || None), None);
-        assert_eq!(resolve(p.kind, || Some(GUID::from_u128(42))), None);
-        assert_eq!(resolve(None, || Some(GUID::zeroed())), None);
+        assert_eq!(resolve(p.kind, p.fixed, || None), None);
+        assert_eq!(resolve(p.kind, p.fixed, || Some(GUID::from_u128(42))), None);
+        assert_eq!(resolve(None, false, || Some(GUID::zeroed())), None);
         assert_eq!(mode_for(&[]), None);
     }
 
     #[test]
-    fn mode_shortcuts_choose_installed_plans_by_id() {
+    fn mode_shortcuts_use_the_surface_overlays_on_the_stock_plan() {
         let plans = [plan(GUID_MIN_POWER_SAVINGS, true), plan(GUID_TYPICAL_POWER_SAVINGS, false), plan(GUID_MAX_POWER_SAVINGS, false)];
-        assert_eq!(target_plan(&plans, Mode::Performance), Some(plans[0].id));
-        assert_eq!(target_plan(&plans, Mode::Balanced), Some(plans[1].id));
-        assert_eq!(target_plan(&plans, Mode::Efficiency), Some(plans[2].id));
-        assert_eq!(target_plan(&plans[..2], Mode::Efficiency), Some(plans[1].id));
-        assert_eq!(target_plan(&plans[..1], Mode::Efficiency), None);
+        for m in [Mode::Recommended, Mode::Better, Mode::Best] {
+            assert_eq!(target_plan(&plans, m), Some(plans[1].id));
+        }
+        assert_eq!(target_plan(&plans[..2], Mode::Better), Some(plans[1].id));
+        assert_eq!(target_plan(&plans[..1], Mode::Best), Some(plans[0].id));
+        assert_eq!(target_plan(&plans[..1], Mode::Recommended), None);
     }
 
     fn screen(id: isize, name: &str, primary: bool) -> crate::util::Monitor {

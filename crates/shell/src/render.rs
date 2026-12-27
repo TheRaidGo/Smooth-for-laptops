@@ -635,11 +635,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.cfg.bar.device_batteries = true;
     st.cfg.bar.low_battery_off.insert("Headphones".into(), "Headphones".into());
     st.screens = vec![os::power::Screen { monitor: 1, level: 0.7 }];
-    st.mode = Some(os::power::Mode::Balanced);
+    st.mode = Some(os::power::Mode::Recommended);
     st.plans = vec![
-        os::power::Plan { id: 1, name: "Balanced".into(), active: true, kind: Some(os::power::Mode::Balanced) },
-        os::power::Plan { id: 2, name: "High performance".into(), active: false, kind: Some(os::power::Mode::Performance) },
-        os::power::Plan { id: 3, name: "Power saver".into(), active: false, kind: Some(os::power::Mode::Efficiency) },
+        os::power::Plan { id: 1, name: "Balanced".into(), active: true, kind: Some(os::power::Mode::Recommended), fixed: false },
+        os::power::Plan { id: 2, name: "High performance".into(), active: false, kind: Some(os::power::Mode::Best), fixed: true },
+        os::power::Plan { id: 3, name: "Power saver".into(), active: false, kind: Some(os::power::Mode::Recommended), fixed: true },
     ];
     const GB: u64 = 1 << 30;
     let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };

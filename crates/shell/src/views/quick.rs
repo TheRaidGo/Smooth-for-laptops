@@ -156,9 +156,9 @@ fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: 
 
 pub fn mode_name(m: Mode) -> &'static str {
     match m {
-        Mode::Efficiency => tr("Efficiency"),
-        Mode::Balanced => tr("Balanced"),
-        Mode::Performance => tr("Performance"),
+        Mode::Recommended => tr("Recommended"),
+        Mode::Better => tr("Better performance"),
+        Mode::Best => tr("Best performance"),
     }
 }
 
@@ -206,7 +206,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let plan = st.mode.map(mode_name).or(st.plans.iter().find(|p| p.active).map(|p| p.name.as_str())).unwrap_or("");
     let (saver, sub, act) = match st.battery {
         Some(b) => (b.saver, if b.saver { tr("Battery saver") } else { plan }, Act::Saver(!b.saver)),
-        None => (st.mode == Some(Mode::Efficiency), plan, Act::Open(What::Quick(Quick::Power))),
+        None => (st.mode == Some(Mode::Recommended), plan, Act::Open(What::Quick(Quick::Power))),
     };
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), sub, saver, act, Some(Act::Open(What::Quick(Quick::Power))));
     a.cut_top(8.0);
@@ -435,7 +435,7 @@ fn power(ui: &mut Ui, mut a: Rect) {
         if st.plans.iter().any(|p| p.active && p.fixed()) {
             ui.right(tr("Switches power plans"), label, 11.5, 400, c.dim);
         }
-        let items: Vec<_> = [Mode::Efficiency, Mode::Balanced, Mode::Performance].into_iter().map(|x| (mode_name(x).to_string(), x == m, Act::Mode(x))).collect();
+        let items: Vec<_> = [Mode::Recommended, Mode::Better, Mode::Best].into_iter().map(|x| (mode_name(x).to_string(), x == m, Act::Mode(x))).collect();
         ui.segments(a.cut_top(40.0), &items);
         a.cut_top(12.0);
     }
