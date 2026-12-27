@@ -63,8 +63,6 @@ const ISLAND_DRAG: f32 = 9.0;
 const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
-/// How far one notch of the wheel scrolls.
-const NOTCH: f32 = 92.0;
 
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
@@ -634,14 +632,14 @@ impl App {
         }
     }
 
-    fn wheel(&mut self, h: isize, delta: i32, sx: i32, sy: i32) {
+    fn wheel(&mut self, h: isize, turn: win::Wheel, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
         if bar {
             // Fine wheels send many small steps.
-            self.turned += delta;
+            self.turned = self.turned.saturating_add(turn.delta);
             let steps = self.turned / 60;
             if steps != 0 {
                 self.turned -= steps * 60;
@@ -649,13 +647,11 @@ impl App {
             }
             return;
         }
-        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
-            let what = s.what.clone();
-            s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH)
-        });
-        self.hover = None;
-        self.point(n, Some((x, y)));
-        self.point_clip();
+        let moved = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.scroll(cx, &s.what, turn));
+        if matches!(moved, Some(Ok(true))) {
+            self.point(n, Some((x, y)));
+            self.point_clip();
+        }
     }
 
     // Touch screens.
