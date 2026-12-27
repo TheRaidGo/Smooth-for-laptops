@@ -566,3 +566,4 @@ Applies Smooth's colours to other apps, File Explorer and file pickers = 他の�
 Match Windows app theme = Windows のアプリテーマを合わせる
 Syncs Light or Dark mode for File Explorer, file pickers and apps = エクスプローラー、ファイル選択ダイアログ、アプリのライト／ダークモードを同期します
 Pick Dark or Light above to sync the Windows app theme. = Windows のアプリテーマを同期するには、上でダークまたはライトを選択してください。
+Hibernate = 休止状態

@@ -566,3 +566,4 @@ Applies Smooth's colours to other apps, File Explorer and file pickers = Smooth 
 Match Windows app theme = Windows uygulama temasını eşleştir
 Syncs Light or Dark mode for File Explorer, file pickers and apps = Dosya Gezgini, dosya seçiciler ve uygulamalar için açık veya koyu modu eşitler
 Pick Dark or Light above to sync the Windows app theme. = Windows uygulama temasını eşitlemek için yukarıdan Koyu veya Açık seçin.
+Hibernate = Hazırda beklet

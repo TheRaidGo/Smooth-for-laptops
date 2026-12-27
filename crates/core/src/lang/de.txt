@@ -564,3 +564,4 @@ Applies Smooth's colours to other apps, File Explorer and file pickers = Überni
 Match Windows app theme = Windows-App-Design anpassen
 Syncs Light or Dark mode for File Explorer, file pickers and apps = Synchronisiert den hellen oder dunklen Modus für Explorer, Dateidialoge und Apps
 Pick Dark or Light above to sync the Windows app theme. = Wählen Sie oben Dunkel oder Hell, um das Windows-App-Design zu synchronisieren.
+Hibernate = Ruhezustand

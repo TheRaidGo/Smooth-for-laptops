@@ -567,3 +567,4 @@ Applies Smooth's colours to other apps, File Explorer and file pickers = Aplica 
 Match Windows app theme = Sincronizar tema de apps do Windows
 Syncs Light or Dark mode for File Explorer, file pickers and apps = Sincroniza o modo claro ou escuro para o Explorador, seletores e apps
 Pick Dark or Light above to sync the Windows app theme. = Escolha Escuro ou Claro acima para sincronizar o tema de apps do Windows.
+Hibernate = Hibernar

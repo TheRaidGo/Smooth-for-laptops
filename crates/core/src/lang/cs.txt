@@ -564,3 +564,4 @@ Applies Smooth's colours to other apps, File Explorer and file pickers = Použij
 Match Windows app theme = Přizpůsobit motiv aplikací Windows
 Syncs Light or Dark mode for File Explorer, file pickers and apps = Synchronizuje světlý nebo tmavý režim pro Průzkumník, dialogy souborů a aplikace
 Pick Dark or Light above to sync the Windows app theme. = Vyberte výše Tmavý nebo Světlý pro synchronizaci motivu aplikací Windows.
+Hibernate = Hibernovat
