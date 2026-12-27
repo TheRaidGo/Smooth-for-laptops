@@ -22,6 +22,7 @@ pub mod store;
 pub mod tasks;
 pub mod theme;
 pub mod toast;
+pub mod touchpad;
 pub mod tray_menu;
 pub mod usage;
 

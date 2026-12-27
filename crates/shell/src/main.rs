@@ -22,7 +22,7 @@ mod update;
 mod views;
 mod win;
 
-use smooth_platform::{taskbar, theme, util};
+use smooth_platform::{taskbar, theme, touchpad, util};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
@@ -69,6 +69,7 @@ fn main() {
         "--restore" => {
             taskbar::restore();
             theme::restore();
+            touchpad::restore();
         }
         "--quit" => {
             // Come back only when it is gone, so that whatever follows can start a new one.
@@ -116,12 +117,14 @@ fn run(trial: bool) {
     match std::panic::catch_unwind(|| app::start(how)) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
+            touchpad::give_back();
             taskbar::give_back(PATIENCE);
             theme::give_back(PATIENCE);
             install::failed(&e);
             std::process::exit(1);
         }
         Err(_) => {
+            touchpad::give_back();
             taskbar::give_back(PATIENCE);
             theme::give_back(PATIENCE);
             std::process::exit(guard::PANIC as i32);
