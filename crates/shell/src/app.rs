@@ -1291,6 +1291,7 @@ impl App {
                 // Nothing to show, so nobody should have to do without the real one.
                 keys::stop();
                 tray::stop();
+                notify::restore_banners();
                 taskbar::give_back(Duration::ZERO);
             }
         }
@@ -1342,6 +1343,18 @@ impl App {
             self.st.tray.clear();
         }
         self.reserve();
+        self.sync_banners();
+    }
+    /// Suppress Windows 11 native toast banners while Smooth's pill notifications are active.
+    fn sync_banners(&self) {
+        if self.run.trial {
+            return;
+        }
+        if self.st.cfg.alerts.in_pill && self.to.notes.is_some() && !self.st.notes_denied {
+            notify::suppress_banners();
+        } else {
+            notify::restore_banners();
+        }
     }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
@@ -1820,9 +1833,17 @@ impl App {
             return;
         }
         match e {
-            notify::Event::Denied => self.st.notes_denied = true,
+            notify::Event::Denied => {
+                if !self.st.notes_denied {
+                    self.st.notes_denied = true;
+                    self.sync_banners();
+                }
+            }
             notify::Event::All(v, new) => {
-                self.st.notes_denied = false;
+                if self.st.notes_denied {
+                    self.st.notes_denied = false;
+                    self.sync_banners();
+                }
                 self.st.notes = v;
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;
@@ -2157,6 +2178,9 @@ impl App {
             self.st.notes.clear();
             self.st.notes_denied = false;
         }
+        if was.alerts.in_pill != now.alerts.in_pill || was.reads_notifications() != now.reads_notifications() {
+            self.sync_banners();
+        }
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
         }
@@ -2222,6 +2246,7 @@ impl App {
         tray::stop();
         self.screens.clear();
         if !self.run.trial {
+            notify::restore_banners();
             taskbar::give_back(Duration::from_secs(2));
         }
     }

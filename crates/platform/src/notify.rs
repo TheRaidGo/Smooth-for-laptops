@@ -40,6 +40,131 @@ pub enum Cmd {
     Clear,
 }
 
+/// File holding the Windows Do Not Disturb profile from before Smooth suppressed native banners.
+fn banners_note() -> PathBuf {
+    crate::util::data_dir().join("banners.txt")
+}
+
+/// Windows Shell's internal Quiet Hours / Do Not Disturb COM object.
+/// Setting `UserSelectedProfile` to `Microsoft.QuietHoursProfile.AlarmsOnly` switches
+/// `ToastNotificationManager.NotificationMode` to `AlarmsOnly`, suppressing native toast
+/// banners while Windows continues writing notifications to `wpndatabase.db` and
+/// `UserNotificationListener`.
+const CLSID_QUIET_HOURS_SETTINGS: GUID = GUID::from_u128(0xF53321FA_34F8_4B7F_B9A3_361877CB94CF);
+const IID_QUIET_HOURS_SETTINGS: GUID = GUID::from_u128(0x6BFF4732_81EC_4FFB_AE67_B6C1BC29631F);
+const PROFILE_UNRESTRICTED: &str = "Microsoft.QuietHoursProfile.Unrestricted";
+const PROFILE_PRIORITY_ONLY: &str = "Microsoft.QuietHoursProfile.PriorityOnly";
+const PROFILE_ALARMS_ONLY: &str = "Microsoft.QuietHoursProfile.AlarmsOnly";
+
+#[repr(C)]
+struct QuietHoursVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(this: *mut QuietHoursSettings) -> u32,
+    get_user_selected_profile: unsafe extern "system" fn(this: *mut QuietHoursSettings, profile: *mut PWSTR) -> HRESULT,
+    put_user_selected_profile: unsafe extern "system" fn(this: *mut QuietHoursSettings, profile: PCWSTR) -> HRESULT,
+}
+
+#[repr(C)]
+struct QuietHoursSettings {
+    vtbl: *const QuietHoursVtbl,
+}
+
+struct ComGuard(bool);
+impl ComGuard {
+    fn enter() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+fn with_quiet_hours<T>(f: impl FnOnce(*mut QuietHoursSettings, &QuietHoursVtbl) -> Option<T>) -> Option<T> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+    let _com = ComGuard::enter();
+    unsafe {
+        let unk: IUnknown = CoCreateInstance(&CLSID_QUIET_HOURS_SETTINGS, None, CLSCTX_LOCAL_SERVER).ok()?;
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        unk.query(&IID_QUIET_HOURS_SETTINGS, &mut raw).ok().ok()?;
+        let obj = raw.cast::<QuietHoursSettings>();
+        if obj.is_null() {
+            return None;
+        }
+        let vtbl = &*(*obj).vtbl;
+        let res = f(obj, vtbl);
+        (vtbl.release)(obj);
+        res
+    }
+}
+
+fn query_quiet_profile() -> Option<String> {
+    with_quiet_hours(|obj, vtbl| unsafe {
+        let mut ptr = PWSTR::null();
+        (vtbl.get_user_selected_profile)(obj, &mut ptr).ok().ok()?;
+        if ptr.is_null() {
+            return None;
+        }
+        let s = ptr.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0.cast()));
+        s
+    })
+}
+
+fn set_quiet_profile(profile: &str) -> bool {
+    with_quiet_hours(|obj, vtbl| unsafe {
+        let wide = HSTRING::from(profile);
+        (vtbl.put_user_selected_profile)(obj, PCWSTR(wide.as_ptr())).ok().ok()
+    })
+    .is_some()
+}
+
+fn parse_saved_profile(text: &str) -> &str {
+    match text.trim() {
+        "0" | "" => PROFILE_UNRESTRICTED,
+        "1" => PROFILE_PRIORITY_ONLY,
+        "2" => PROFILE_ALARMS_ONLY,
+        other => other,
+    }
+}
+
+/// Suppress Windows 11 native toast banners by switching Do Not Disturb to Alarms Only.
+/// Saves the previous profile to disk first so exit, crash, or `--restore` puts it back.
+/// If the user already has Alarms Only active, nothing is recorded or changed.
+pub fn suppress_banners() {
+    let note = banners_note();
+    if note.exists() {
+        return;
+    }
+    let Some(prev) = query_quiet_profile() else { return };
+    if prev.eq_ignore_ascii_case(PROFILE_ALARMS_ONLY) {
+        return;
+    }
+    if smooth_core::store::write_atomic(&note, prev.as_bytes()).is_err() {
+        return;
+    }
+    if !set_quiet_profile(PROFILE_ALARMS_ONLY) {
+        let _ = std::fs::remove_file(note);
+    }
+}
+
+/// Restore the Windows Do Not Disturb profile saved by `suppress_banners`.
+/// Safe to call at any time and from any process (including the guard).
+pub fn restore_banners() {
+    let note = banners_note();
+    let Ok(t) = std::fs::read_to_string(&note) else { return };
+    let prev = parse_saved_profile(&t);
+    if set_quiet_profile(prev) {
+        let _ = std::fs::remove_file(note);
+    }
+}
+
 /// The list that Windows itself keeps.
 fn database() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))
@@ -241,5 +366,11 @@ mod tests {
         assert!(gone.contains(&7), "held back while Windows still lists it");
         still_gone(&mut gone, &[8], false);
         assert!(gone.is_empty(), "forgotten once Windows drops it");
+    }
+
+    #[test]
+    fn queries_windows_quiet_profile() {
+        let p = query_quiet_profile();
+        assert!(p.as_deref().is_some_and(|s| s.starts_with("Microsoft.QuietHoursProfile.")), "unexpected quiet profile: {p:?}");
     }
 }
