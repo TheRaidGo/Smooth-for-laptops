@@ -552,7 +552,7 @@ impl App {
     }
 
     /// Start and stop whatever costs something, depending on what is on show.
-    fn demand(&mut self) {
+    pub fn demand(&mut self) {
         let bar = self.bar_visible();
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
