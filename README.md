@@ -62,6 +62,11 @@ permission, and a click opens that thread. Off until you switch it on under *Not
 **Quick settings** hold Wi-Fi, Bluetooth, sound output, a volume for every app, brightness (external monitors too), power
 mode, colour picker, night light, and the icons other programs keep in the notification area.
 
+**Device batteries.** A small ring beside the volume shows what is left in a wireless mouse, headphones or a controller, and turns red
+when it is time to charge. Quick settings have the numbers. Works with Bluetooth devices that tell Windows their level, and with the
+receivers of the VXE Dragonfly R1 and the 8BitDo Ultimate 2. Off until you switch it on under *Settings → Bar*,
+where you also choose which devices may say that they are low.
+
 ![Light theme: weather, home panel and Start](docs/images/light.jpg)
 
 Colours follow the wallpaper. There is a dark and a light theme, keyboard control everywhere, names and values for screen readers,

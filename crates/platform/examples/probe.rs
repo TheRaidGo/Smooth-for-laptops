@@ -69,6 +69,7 @@ fn main() {
                 let _ = tx.send(net::Cmd::Devices);
                 wait(4000);
             }
+            "devices" => println!("{:#?}", devices::read()),
             "power" => {
                 println!("{:?} {:?}", power::battery(), power::mode());
                 println!("{:?}", power::plans());

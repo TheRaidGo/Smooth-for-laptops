@@ -238,6 +238,17 @@ is shown instead.
 The same text can say where a click leads. An address that anybody can open is opened; what only the sender understands is not guessed at, and the app
 comes forward instead. A message never puts a window away, as a click on the icon does.
 
+## Device batteries
+
+Off by default; while it is on, a thread asks once a minute, and not while the screen is off. `platform/devices.rs` takes the levels
+Windows has for Bluetooth and asks the receivers it knows. They are found by the vendor and product in their path, so no other device is
+ever opened, and they are only asked for their state. `core/devices.rs` has the two protocols, which follow the drivers of
+[BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) (GPL-3.0). Devices sleep after seconds, so the last level is
+kept for half an hour and drawn paler. Low is said once, and again only after a charge.
+
+A new receiver is a line in `RECEIVERS`, a function that asks, and a test of its frames. Try it with
+`cargo run -p smooth-platform --example probe -- devices`.
+
 ## Uninstalling
 
 Windows has a list of apps and a list of uninstallers, and nothing that ties one to the other. `core/removal.rs` does, by the name without its

@@ -280,6 +280,24 @@ fn rows(l: &mut List, p: Page) {
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
             }
+            l.toggle(tr("Device batteries"), tr("Of wireless mice, headphones and controllers, beside the volume"), cfg.bar.device_batteries, |c| c.bar.device_batteries ^= true);
+            if cfg.bar.device_batteries {
+                l.toggle(tr("Say when a battery is low"), tr("Once, at 20 percent"), cfg.bar.low_battery, |c| c.bar.low_battery ^= true);
+                for (id, name) in smooth_core::devices::known(&st.met, &cfg.bar.low_battery_off).into_iter().filter(|_| cfg.bar.low_battery) {
+                    let on = !cfg.bar.low_battery_off.contains_key(&id);
+                    let set = Act::Set(Rc::new({
+                        let name = name.clone();
+                        move |c| {
+                            if on {
+                                c.bar.low_battery_off.insert(id.clone(), name.clone());
+                            } else {
+                                c.bar.low_battery_off.remove(&id);
+                            }
+                        }
+                    }));
+                    l.switch(&name, tr("Say when it is low"), on, set);
+                }
+            }
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             if let Some(q) = l.row(tr("App icon size"), "", 250.0) {

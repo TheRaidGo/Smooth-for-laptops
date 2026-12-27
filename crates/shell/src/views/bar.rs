@@ -8,6 +8,7 @@ use smooth_core::bubble::Level;
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
 use smooth_core::date::{countdown, minutes, Date};
+use smooth_core::devices::{self, Device, Kind as DeviceKind};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, span, tr, weekday_short};
 use smooth_core::{rect, Rect};
@@ -191,6 +192,19 @@ fn gauge(f: &mut Flow, v: f32, glyph: char) {
     });
 }
 
+/// The icon of a wireless device and the colours of its ring and of the icon, paler while it sleeps.
+pub fn device_look(c: &Palette, d: &Device) -> (char, Color, Color) {
+    let glyph = match d.kind {
+        DeviceKind::Mouse => g::MOUSE,
+        DeviceKind::Keyboard => g::KEYBOARD,
+        DeviceKind::Headphones => g::HEADPHONES,
+        DeviceKind::Controller => g::CONTROLLER,
+        DeviceKind::Other => g::BLUETOOTH,
+    };
+    let pale = |x: Color| if d.asleep { x.mix(c.track, 0.5) } else { x };
+    (glyph, pale(if d.low() { c.bad } else { c.dim }), pale(c.text))
+}
+
 pub fn sky_glyph(s: Sky, day: bool) -> &'static str {
     match s {
         Sky::Clear if day => "☀️",
@@ -304,7 +318,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
-            let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
+            let mut now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
+            for d in devices::on_bar(&st.devices) {
+                now += &format!(", {} {}", d.name, smooth_core::i18n::percent(d.percent));
+            }
             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
                 if !st.in_use.microphone.is_empty() {
                     f.icon(g::MIC, 13.0, c.warn);
@@ -325,6 +342,14 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     }
                     f.gap(3.0);
                     f.sized(&smooth_core::i18n::percent(b.percent), "88%", 12.5, 400, c.dim);
+                }
+                for d in devices::on_bar(&st.devices) {
+                    f.gap(7.0);
+                    f.add(22.0, |ui, r| {
+                        let (glyph, ring, icon) = device_look(&c, d);
+                        ui.p.ring(r.cx(), r.cy(), 10.0, 2.0, d.percent as f32 / 100.0, ring, c.track);
+                        ui.p.icon(glyph, r, 10.0, icon);
+                    });
                 }
             });
             let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));

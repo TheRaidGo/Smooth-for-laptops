@@ -1,7 +1,8 @@
 //! Quick settings: what the status island grows into.
-use super::bar::{battery_color, battery_glyph, net_glyph, percent, volume_glyph};
+use super::bar::{battery_color, battery_glyph, device_look, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
+use smooth_core::devices::Device;
 use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
 use smooth_platform::power::Mode;
@@ -10,6 +11,8 @@ use std::rc::Rc;
 const W: f32 = 384.0;
 const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
+/// The height of a line of wireless devices, which holds two.
+const DEVICE_H: f32 = 34.0;
 
 fn tray(st: &State) -> Vec<usize> {
     st.tray.iter().enumerate().filter(|(_, i)| i.available()).map(|(i, _)| i).collect()
@@ -55,7 +58,8 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Main => {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
             let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+            let devices = st.devices.len().div_ceil(2) as f32 * DEVICE_H;
+            PAD * 2.0 + devices + if devices > 0.0 { 8.0 } else { 0.0 } + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
         }
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
@@ -215,6 +219,14 @@ fn main(ui: &mut Ui, mut a: Rect) {
     } else {
         shortcuts(ui, tiles);
     }
+    for two in st.devices.chunks(2) {
+        for (d, r) in two.iter().zip(a.cut_top(DEVICE_H).columns(2, 8.0)) {
+            device(ui, d, r);
+        }
+    }
+    if !st.devices.is_empty() {
+        a.cut_top(8.0);
+    }
     let icons = tray(st);
     if !icons.is_empty() {
         let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
@@ -253,6 +265,35 @@ fn main(ui: &mut Ui, mut a: Rect) {
         foot.cut_left(6.0);
         ui.text(&tr("{} is listening").replace("{}", &st.app_name(m)), foot, 12.5, 400, c.dim);
     }
+}
+
+/// A wireless device and what is left in it.
+fn device(ui: &mut Ui, d: &Device, r: Rect) {
+    let c = ui.c;
+    let left = smooth_core::i18n::percent(d.percent);
+    let state = if d.charging {
+        tr("Charging")
+    } else if d.asleep {
+        tr("Asleep, last known level")
+    } else {
+        ""
+    };
+    let s = ui.spot(r, &d.name, 10.0, Act::Url("ms-settings:bluetooth".into()));
+    s.detail = if state.is_empty() { left.clone() } else { format!("{left}, {state}") };
+    s.tip = Some(format!("{}: {}", d.name, s.detail));
+    let mut r = r.inset(6.0, 0.0);
+    let (glyph, ring, icon) = device_look(&c, d);
+    let at = r.cut_left(22.0);
+    ui.p.ring(at.cx(), at.cy(), 10.0, 2.0, d.percent as f32 / 100.0, ring, c.track);
+    ui.p.icon(glyph, at, 10.0, icon);
+    r.cut_left(8.0);
+    let w = ui.p.measure(&left, 12.5, 400);
+    ui.right(&left, r.cut_right(w + 2.0), 12.5, 400, if d.low() { ring } else { c.dim });
+    if d.charging {
+        ui.p.icon(g::BOLT, r.cut_right(16.0), 11.0, c.dim);
+    }
+    r.cut_right(6.0);
+    ui.text(&d.name, r, 12.5, 400, icon);
 }
 
 fn shortcuts(ui: &mut Ui, mut a: Rect) {
