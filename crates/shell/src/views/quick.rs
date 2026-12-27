@@ -59,9 +59,9 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
             let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
             let devices = st.devices.len().div_ceil(2) as f32 * DEVICE_H;
-            PAD * 2.0 + devices + if devices > 0.0 { 8.0 } else { 0.0 } + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+            PAD * 2.0 + devices + if devices > 0.0 { 8.0 } else { 0.0 } + 70.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
         }
-        Quick::Wifi | Quick::Bluetooth => 440.0,
+        Quick::Wifi | Quick::Vpn | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 128.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
@@ -81,6 +81,16 @@ pub fn draw(ui: &mut Ui, q: Quick) {
                 ui.center(tr("No tray icons"), a, 13.0, 400, ui.c.dim);
             } else {
                 ui.out.body = Some((a, n as f32 * 46.0));
+            }
+        }
+        Quick::Vpn => {
+            let mut a = a;
+            head(ui, &mut a, "VPN", None);
+            let profiles = &ui.st.net.vpn;
+            if profiles.is_empty() {
+                ui.empty(a, g::SHIELD, "VPN", tr("Not available"));
+            } else {
+                ui.out.body = Some((a, profiles.len() as f32 * 62.0));
             }
         }
         Quick::Wifi => wifi(ui, a),
@@ -119,9 +129,14 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
     ui.p.icon(glyph, i, 16.0, if on { c.on_accent } else { c.text });
     a.cut_left(10.0);
     if let Some(m) = more {
-        let b = a.cut_right(22.0);
-        ui.p.icon(g::RIGHT, b, 11.0, c.dim);
-        ui.spot(rect(b.x - 6.0, r.y, r.right() - b.x + 6.0, r.h), &format!("{title}: {}", tr("more")), 17.0, m);
+        if matches!(m, Act::EditVpn(..)) {
+            let b = a.cut_right(36.0);
+            ui.icon_button(b.center(36.0, 36.0), g::SETTINGS, &format!("{title}: {}", tr("Settings")), m);
+        } else {
+            let b = a.cut_right(22.0);
+            ui.p.icon(g::RIGHT, b, 11.0, c.dim);
+            ui.spot(rect(b.x - 6.0, r.y, r.right() - b.x + 6.0, r.h), &format!("{title}: {}", tr("more")), 17.0, m);
+        }
     }
     ui.text(title, rect(a.x, a.cy() - 18.0, a.w, 18.0), 13.0, 600, c.text);
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
@@ -194,6 +209,13 @@ fn main(ui: &mut Ui, mut a: Rect) {
         None => (st.mode == Some(Mode::Efficiency), plan, Act::Open(What::Quick(Quick::Power))),
     };
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), sub, saver, act, Some(Act::Open(What::Quick(Quick::Power))));
+    a.cut_top(8.0);
+    let profiles = || Act::Open(What::Quick(Quick::Vpn));
+    let (name, connected, action) = match n.vpn.iter().find(|vpn| vpn.connected).or_else(|| n.vpn.first()) {
+        Some(vpn) => (vpn.name.as_str(), vpn.connected, Act::Vpn(vpn.name.clone(), vpn.connected)),
+        None => (tr("Not available"), false, profiles()),
+    };
+    wide(ui, a.cut_top(62.0), g::SHIELD, "VPN", name, connected, action, Some(profiles()));
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
@@ -482,6 +504,15 @@ pub fn body(ui: &mut Ui, q: Quick) {
                     f.cut_right(8.0);
                     ui.field(f, Field::WifiPassword, tr("Password"), Some(g::KEY), 13.0);
                 }
+            }
+        }
+        Quick::Vpn => {
+            for vpn in &st.net.vpn {
+                let name = &vpn.name;
+                let on = vpn.connected;
+                let row = a.cut_top(62.0).inset(0.0, 4.0);
+                let status = if on { tr("Connected") } else { tr("Not connected") };
+                wide(ui, row, g::SHIELD, name, status, on, Act::Vpn(name.clone(), on), Some(Act::EditVpn(name.clone())));
             }
         }
         Quick::Bluetooth => {

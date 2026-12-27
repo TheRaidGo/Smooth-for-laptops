@@ -1,6 +1,9 @@
 //! Connection, Wi-Fi networks, Bluetooth.
 use crate::Post;
 use smooth_core::devices::Kind;
+use std::io::Write;
+use std::os::windows::io::AsRawHandle;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +14,10 @@ use windows::Devices::Radios::*;
 use windows::Networking::Connectivity::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::WiFi::*;
+use windows::Win32::Storage::FileSystem::ReadFile;
+use windows::Win32::System::Pipes::PeekNamedPipe;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Wifi {
@@ -32,6 +39,7 @@ pub struct Bluetooth {
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Net {
+    pub vpn: Vec<Vpn>,
     pub online: bool,
     /// Name of the connection; the network's name on Wi-Fi.
     pub name: String,
@@ -52,6 +60,8 @@ pub struct Net {
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Refresh,
+    ToggleVpn(String, bool),
+    VpnStatus(Vec<Vpn>),
     /// Look around for Wi-Fi networks.
     Scan,
     Scanned(Instant),
@@ -338,6 +348,272 @@ pub(crate) fn paired() -> Vec<Bluetooth> {
     out
 }
 
+pub const HAPP: &str = "Happ";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vpn {
+    pub name: String,
+    pub connected: bool,
+    pub happ: bool,
+}
+impl Vpn {
+    fn windows(name: String, connected: bool) -> Vpn {
+        Vpn { name, connected, happ: false }
+    }
+    fn happ(connected: bool) -> Vpn {
+        Vpn { name: HAPP.into(), connected, happ: true }
+    }
+}
+
+pub fn edit_vpn(name: &str) -> Result<()> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{IShellDispatch, Shell};
+
+    unsafe {
+        let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
+        // CSIDL_CONNECTIONS is the Network Connections folder.
+        let items = shell.NameSpace(&49i32.into())?.Items()?;
+        for index in 0..items.Count()? {
+            let item = items.Item(&index.into())?;
+            if item.Name()?.to_string() == name {
+                return item.InvokeVerb(&BSTR::from("properties").into());
+            }
+        }
+    }
+    Err(Error::from_hresult(E_FAIL))
+}
+
+fn happ_exe() -> Option<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from(r"C:\Program Files\FlyFrogLLC\Happ\Happ.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\FlyFrogLLC\Happ\Happ.exe"),
+    ];
+    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Ok(root) = std::env::var(var) {
+            paths.push(PathBuf::from(root).join("FlyFrogLLC").join("Happ").join("Happ.exe"));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        paths.push(PathBuf::from(&local).join("Programs").join("Happ").join("Happ.exe"));
+        paths.push(PathBuf::from(local).join("Happ").join("Happ.exe"));
+    }
+    paths.into_iter().find(|p| p.is_file())
+}
+
+fn happ_installed() -> bool {
+    happ_exe().is_some()
+}
+
+pub fn open_vpn(name: &str) -> Result<()> {
+    if name == HAPP {
+        if crate::util::open("happ://open") {
+            return Ok(());
+        }
+        if let Some(exe) = happ_exe() {
+            use std::os::windows::process::CommandExt;
+            if std::process::Command::new(exe).arg("happ://open").creation_flags(0x08000000).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    edit_vpn(name)
+}
+
+fn happ_command(action: &str) {
+    let uri = format!("happ://{action}");
+    if let Some(exe) = happ_exe() {
+        use std::os::windows::process::CommandExt;
+        // `--autostart` keeps Happ in the tray; an already running copy gets the link.
+        if std::process::Command::new(exe).arg("--autostart").arg(&uri).creation_flags(0x08000000).spawn().is_ok() {
+            return;
+        }
+    }
+    let _ = crate::util::open(&uri);
+}
+
+fn happ_pipe_path() -> Option<String> {
+    let mut session = 0u32;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session).ok()? };
+    Some(format!(r"\\.\pipe\happd-v2-{session}"))
+}
+
+/// Ask Happ's service whether its tunnel or core process is up.
+fn happ_running() -> bool {
+    let Some(path) = happ_pipe_path() else { return false };
+    let Ok(mut pipe) = std::fs::OpenOptions::new().read(true).write(true).open(path) else { return false };
+    let handle = HANDLE(pipe.as_raw_handle() as _);
+    let requests = [
+        r#"{"action":"client-hello","request-id":"0"}"#,
+        r#"{"action":"list","request-id":"1"}"#,
+        r#"{"action":"tun-status","request-id":"2"}"#,
+        r#"{"action":"wg-status","request-id":"3"}"#,
+    ];
+    for req in requests {
+        let len = req.len() as u32;
+        let mut frame = Vec::with_capacity(4 + req.len());
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(req.as_bytes());
+        if pipe.write_all(&frame).is_err() {
+            return false;
+        }
+    }
+    if pipe.flush().is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(900);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let (mut list, mut tun, mut wg) = (false, false, false);
+    let (mut got_list, mut got_tun, mut got_wg) = (false, false, false);
+    while Instant::now() < deadline && !(got_list && got_tun && got_wg) {
+        let mut avail = 0u32;
+        if unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) }.is_err() {
+            break;
+        }
+        if avail == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let want = (avail as usize).min(chunk.len());
+        let mut got = 0u32;
+        if unsafe { ReadFile(handle, Some(&mut chunk[..want]), Some(&mut got), None) }.is_err() || got == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..got as usize]);
+        loop {
+            if buf.len() < 4 {
+                break;
+            }
+            let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            if len > 1024 * 1024 {
+                return false;
+            }
+            if buf.len() < 4 + len {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buf[4..4 + len]).into_owned();
+            buf.drain(..4 + len);
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            let Some(id) = v.get("request-id").and_then(|x| x.as_str()) else { continue };
+            match id {
+                "1" => {
+                    got_list = true;
+                    list = v.get("processes").and_then(|x| x.as_array()).is_some_and(|a| !a.is_empty());
+                }
+                "2" => {
+                    got_tun = true;
+                    tun = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
+                }
+                "3" => {
+                    got_wg = true;
+                    wg = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
+                }
+                _ => {}
+            }
+        }
+    }
+    list || tun || wg
+}
+
+fn wait_happ(want: bool) -> bool {
+    for _ in 0..40 {
+        if happ_running() == want {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
+}
+
+fn windows_profiles() -> Vec<Vpn> {
+    use std::os::windows::process::CommandExt;
+    let script = r#"
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $profiles = @(Get-VpnConnection -ErrorAction SilentlyContinue) + @(Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue)
+        foreach ($vpn in $profiles) { "$($vpn.ConnectionStatus)|$($vpn.Name)" }
+    "#;
+    let Ok(output) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (status, name) = line.split_once('|')?;
+            Some(Vpn::windows(name.to_owned(), status == "Connected"))
+        })
+        .collect()
+}
+
+fn vpn_profiles() -> Vec<Vpn> {
+    let mut profiles = windows_profiles();
+    if happ_installed() {
+        profiles.push(Vpn::happ(happ_running()));
+    }
+    profiles
+}
+
+fn disconnect_windows(name: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("rasdial.exe")
+        .args([name, "/disconnect"])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn switch_vpn(name: &str, disconnect: bool) {
+    let profiles = vpn_profiles();
+    let Some(target) = profiles.iter().find(|vpn| vpn.name == name) else { return };
+    if target.connected != disconnect {
+        return;
+    }
+    if target.happ {
+        if disconnect {
+            happ_command("disconnect");
+            let _ = wait_happ(false);
+            return;
+        }
+        for profile in profiles.iter().filter(|vpn| !vpn.happ && vpn.connected) {
+            if !disconnect_windows(&profile.name) {
+                return;
+            }
+        }
+        happ_command("connect");
+        let _ = wait_happ(true);
+        return;
+    }
+    if disconnect {
+        let _ = disconnect_windows(name);
+        return;
+    }
+    if profiles.iter().any(|vpn| vpn.happ && vpn.connected) {
+        happ_command("disconnect");
+        let _ = wait_happ(false);
+    }
+    for profile in profiles.iter().filter(|vpn| !vpn.happ && vpn.connected && vpn.name != name) {
+        if !disconnect_windows(&profile.name) {
+            return;
+        }
+    }
+    // Windows can still report the previous connection after rasdial exits.
+    for _ in 0..5 {
+        let current = windows_profiles();
+        if !current.iter().any(|vpn| vpn.name == name) {
+            return;
+        }
+        if current.iter().all(|vpn| !vpn.connected) {
+            let _ = std::process::Command::new("rasphone.exe").args(["-d", name]).status();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 pub fn start(post: Post<Net>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
@@ -361,11 +637,27 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         let mut net = Net::default();
         let mut pending: Option<Scan> = None;
         let mut last = None;
+        let mut checking_vpn = false;
+        let mut pending_vpn = None;
         let mut cmd = Cmd::Refresh;
         loop {
             let scan = matches!(cmd, Cmd::Scan);
             let devices = matches!(cmd, Cmd::Devices);
             match cmd {
+                Cmd::Refresh if !checking_vpn => {
+                    checking_vpn = true;
+                    let sender = own.clone();
+                    crate::util::thread("vpn", move || {
+                        let _ = sender.send(Cmd::VpnStatus(vpn_profiles()));
+                    });
+                }
+                Cmd::VpnStatus(profiles) => {
+                    checking_vpn = false;
+                    net.vpn = profiles;
+                }
+                Cmd::ToggleVpn(name, connected) => {
+                    pending_vpn = Some((name, connected));
+                }
                 Cmd::Scanned(until) => {
                     // An answer can arrive just after its timeout, even during another scan.
                     if let Some(done) = pending.take_if(|s| s.notice.until == until) {
@@ -405,6 +697,16 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                     }
                 },
                 _ => {}
+            }
+            if !checking_vpn {
+                if let Some((name, disconnect)) = pending_vpn.take() {
+                    checking_vpn = true;
+                    let sender = own.clone();
+                    crate::util::thread("vpn-toggle", move || {
+                        switch_vpn(&name, disconnect);
+                        let _ = sender.send(Cmd::VpnStatus(vpn_profiles()));
+                    });
+                }
             }
             status(&mut net);
             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
