@@ -190,6 +190,10 @@ pub struct Look {
     pub marquee: bool,
     pub album_colour: bool,
     pub saving: Saving,
+    /// Apply the palette to other apps' title bars and borders through DWM.
+    pub theme_windows: bool,
+    /// Keep Windows' app mode (File Explorer, file pickers) in sync with a chosen Light or Dark theme.
+    pub sync_windows_theme: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -345,6 +349,8 @@ impl Default for Look {
             marquee: true,
             album_colour: true,
             saving: Saving::Auto,
+            theme_windows: false,
+            sync_windows_theme: false,
         }
     }
 }
