@@ -22,6 +22,8 @@ type Done = windows::core::Result<()>;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// Explorer waits for a delay and idle CPU/disk before launching `Run` entries unless disabled here.
+const SERIALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize";
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
 
 fn exe() -> PathBuf {
@@ -38,7 +40,9 @@ pub fn autostart() -> bool {
 pub fn set_autostart(on: bool) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+        let _ = util::reg_set_u32(HKEY_CURRENT_USER, SERIALIZE, "StartupDelayInMSec", 0);
+        let _ = util::reg_set_u32(HKEY_CURRENT_USER, SERIALIZE, "WaitForIdleState", 0);
+        util::reg_set_first_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
     } else {
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
         Ok(())
