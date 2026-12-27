@@ -1806,16 +1806,22 @@ impl App {
 
     fn power(&mut self) -> bool {
         let before = self.st.battery;
-        let b = power::battery();
+        let mut b = power::battery();
+        if self.st.manual_saver {
+            if let Some(b) = &mut b {
+                b.saver = true;
+            }
+        }
         if b != before {
             self.st.battery = b;
             self.dirty |= topic::POWER;
         }
         let was = self.st.saving();
-        self.st.saver = power::saver();
+        self.st.saver = power::saver() || self.st.manual_saver;
         if was != self.st.saving() {
             self.wallpaper();
             self.after(Tick::Restyle, 25);
+            self.demand();
         }
         power_source_changed(before, b)
     }

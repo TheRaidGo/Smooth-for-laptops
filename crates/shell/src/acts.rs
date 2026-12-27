@@ -361,10 +361,19 @@ impl App {
                 }
             }
             Act::Saver(on) => {
+                let was = self.st.saving();
+                self.st.manual_saver = on;
+                let effective = power::saver() || on;
+                self.st.saver = effective;
                 if let Some(b) = &mut self.st.battery {
-                    b.saver = on;
+                    b.saver = effective;
                 }
                 let _ = self.to.power.send(power::Pick::Saver(on));
+                if was != self.st.saving() {
+                    self.wallpaper();
+                    self.after(Tick::Restyle, 25);
+                    self.demand();
+                }
                 self.dirty |= topic::POWER;
                 self.later(Tick::Power, 300);
             }

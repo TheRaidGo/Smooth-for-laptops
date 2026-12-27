@@ -394,6 +394,8 @@ pub struct State {
     pub battery: Option<os::power::Battery>,
     /// Windows saves energy.
     pub saver: bool,
+    /// The user asked Smooth for energy saving even when Windows' own Energy Saver does not engage.
+    pub manual_saver: bool,
     /// Wireless devices, the emptiest first.
     pub devices: Vec<Device>,
     /// All that were met since the start, even asleep: id and name.
@@ -495,6 +497,7 @@ impl State {
             net: Default::default(),
             battery: None,
             saver: false,
+            manual_saver: false,
             devices: vec![],
             met: BTreeMap::new(),
             screens: vec![],
@@ -551,7 +554,7 @@ impl State {
     }
     /// Do with less: no live blur, no sound wave, and a look at the load less often.
     pub fn saving(&self) -> bool {
-        self.cfg.look.saving.on(self.saver)
+        self.cfg.look.saving.on(self.saver || self.manual_saver)
     }
     pub fn today(&self) -> Date {
         Date::of(self.now)
