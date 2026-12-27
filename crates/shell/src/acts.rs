@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, keys, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 
@@ -291,6 +291,17 @@ impl App {
             }
             Act::HappRefresh => {
                 let _ = self.to.net.send(net::Cmd::HappRefresh);
+            }
+            Act::Lang(hkl) => {
+                if self.st.kbd_layouts.is_empty() {
+                    self.st.kbd_layouts = keys::keyboard_layouts();
+                }
+                keys::set_keyboard_layout(hkl);
+                if let Some(i) = self.st.kbd_layouts.iter().position(|l| l.hkl == hkl) {
+                    self.st.kbd_selected = i;
+                    self.st.kbd_lang = Some(self.st.kbd_layouts[i].code.clone());
+                }
+                self.dirty |= topic::CLOCK;
             }
             Act::Bluetooth(on) => {
                 self.st.net.bluetooth = Some(on);

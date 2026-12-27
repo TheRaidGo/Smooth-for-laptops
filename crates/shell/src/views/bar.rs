@@ -333,11 +333,11 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
                 f.gap(8.0);
-                if st.net.vpn.iter().any(|v| v.connected) || st.net.happ.connected {
-                    f.icon(g::SHIELD, 14.0, c.accent);
-                    f.gap(8.0);
-                }
                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
+                if st.net.vpn.iter().any(|v| v.connected) || st.net.happ.connected {
+                    f.gap(8.0);
+                    f.icon(g::SHIELD, 14.0, c.accent);
+                }
                 if let Some(b) = &st.battery {
                     f.gap(8.0);
                     f.icon(battery_glyph(b), 17.0, battery_color(b, &c));
@@ -358,7 +358,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             });
             if st.cfg.alerts.kbd_pill {
                 if let Some(lang) = &st.kbd_lang {
-                    chunk(f, tr("Keyboard layout"), lang.clone(), Act::Open(What::Quick(Quick::Main)), &mut |f| {
+                    chunk(f, tr("Keyboard layout"), lang.clone(), Act::Open(What::Menu(Menu::Keyboard)), &mut |f| {
                         let w = f.sh.measure(lang, 12.5, 600, None).0.ceil() + 2.0;
                         f.add(w, |ui, r| ui.center(lang, r, 12.5, 600, c.text));
                     });

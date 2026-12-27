@@ -132,6 +132,18 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.extend(smooth_core::i18n::locales().iter().map(|l| line(l.code, l.name())));
             v
         }
+        Menu::Keyboard => {
+            let layouts = if st.kbd_layouts.is_empty() { smooth_platform::keys::keyboard_layouts() } else { st.kbd_layouts.clone() };
+            let current = layouts
+                .iter()
+                .position(|l| st.kbd_lang.as_deref() == Some(l.code.as_str()))
+                .or_else(|| layouts.iter().position(|l| l.hkl == smooth_platform::keys::active_hkl()));
+            layouts
+                .into_iter()
+                .enumerate()
+                .map(|(idx, l)| Some(Item { glyph: if current == Some(idx) { g::CHECK } else { NONE }, label: format!("{}  {}", l.code, l.name), act: Act::Lang(l.hkl), bad: false }))
+                .collect()
+        }
         Menu::Power => {
             let mut v = vec![i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)), i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep))];
             if smooth_platform::util::session::can_hibernate() {

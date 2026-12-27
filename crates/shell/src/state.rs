@@ -72,6 +72,8 @@ pub enum Menu {
     Power,
     /// The languages to choose from.
     Language,
+    /// Keyboard layouts of Windows to choose from.
+    Keyboard,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
@@ -216,6 +218,8 @@ pub enum Act {
     EditVpn(String),
     HappServer(String),
     HappRefresh,
+    /// Switch to an installed keyboard layout by its handle.
+    Lang(isize),
     Connect(String, bool),
     Disconnect,
     Output(String),
