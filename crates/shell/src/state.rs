@@ -218,11 +218,18 @@ pub enum Act {
     EditVpn(String),
     HappServer(String),
     HappRefresh,
+    /// Switch the noise cancellation mode of the connected supported headphones.
+    Anc(os::headphones::AncMode),
+    /// Fold or unfold the noise cancellation choices in Sound.
+    AncToggle,
+    /// Open Sound with the noise cancellation choices ready.
+    ShowAnc,
     /// Switch to an installed keyboard layout by its handle.
     Lang(isize),
     Connect(String, bool),
     Disconnect,
     Output(String),
+    Spatial(os::audio::SpatialKind),
     Mixer,
     Mute,
     MuteApp(String, bool),
@@ -343,12 +350,21 @@ pub struct Shot {
     pub away: bool,
 }
 
+/// A headphone noise-cancellation change, shown in the pill with a short animation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AncFlash {
+    pub mode: os::headphones::AncMode,
+    pub started: Instant,
+    pub until: Instant,
+}
+
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pill {
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
     Level(Level),
+    Anc(os::headphones::AncMode),
     Toast,
     Shot,
     Code,
@@ -391,6 +407,9 @@ pub struct State {
     pub sound: os::audio::Sound,
     pub mixer: bool,
     pub net: os::net::Net,
+    pub headphones: os::headphones::State,
+    /// Whether the noise cancellation choices are unfolded in Sound.
+    pub anc_open: bool,
     pub battery: Option<os::power::Battery>,
     /// Windows saves energy.
     pub saver: bool,
@@ -419,6 +438,8 @@ pub struct State {
     pub shot: Option<Shot>,
     /// The volume or the brightness has just changed, and until when the pill says so.
     pub level: Option<(Level, Instant)>,
+    /// Headphone noise cancellation changed; the pill plays its animation until then.
+    pub anc_flash: Option<AncFlash>,
     /// The brightness of the laptop's own panel, 0–1.
     pub light: f32,
     pub kbd_lang: Option<String>,
@@ -495,6 +516,8 @@ impl State {
             sound: Default::default(),
             mixer: false,
             net: Default::default(),
+            headphones: Default::default(),
+            anc_open: false,
             battery: None,
             saver: false,
             manual_saver: false,
@@ -514,6 +537,7 @@ impl State {
             code: None,
             shot: None,
             level: None,
+            anc_flash: None,
             light: 0.0,
             kbd_lang: None,
             kbd_layouts: vec![],
@@ -646,6 +670,8 @@ impl State {
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if let Some((what, _)) = self.level.filter(|l| l.1 > now) {
             Pill::Level(what)
+        } else if let Some(flash) = self.anc_flash.filter(|f| f.until > now) {
+            Pill::Anc(flash.mode)
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
             Pill::Shot
@@ -746,6 +772,16 @@ mod tests {
             assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
         }
         assert!(st.agenda(d.add(2)).is_empty());
+    }
+    #[test]
+    fn anc_flash_owns_the_pill_until_it_expires() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let now = Instant::now();
+        st.anc_flash = Some(AncFlash { mode: os::headphones::AncMode::Transparency, started: now, until: now + Duration::from_secs(2) });
+        assert_eq!(st.pill(), Pill::Anc(os::headphones::AncMode::Transparency));
+        st.anc_flash = Some(AncFlash { mode: os::headphones::AncMode::Smart, started: now, until: now - Duration::from_millis(1) });
+        assert_ne!(st.pill(), Pill::Anc(os::headphones::AncMode::Smart));
     }
     #[test]
     fn the_pill_shows_events_of_your_own() {

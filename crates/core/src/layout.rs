@@ -112,6 +112,66 @@ pub fn input_bounds(boxes: &[(i32, i32, i32, i32, i32)], w: i32, h: i32) -> (i32
     }
 }
 
+/// Touch edge gestures: how close to the screen border a finger must come down, and how far it
+/// must travel, in device-independent pixels (multiplied by the monitor DPI scale).
+pub const EDGE_ZONE: f32 = 20.0;
+pub const EDGE_SWIPE: f32 = 44.0;
+/// How far a touch moves before it is clear it is not an edge swipe after all.
+pub const EDGE_ABANDON: f32 = 12.0;
+
+pub fn edge_zone(scale: f32) -> f32 {
+    EDGE_ZONE * scale
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeGesture {
+    /// Bottom edge, swipe up: Start.
+    Start,
+    /// Right edge, swipe inwards: Quick settings.
+    Quick,
+    /// Bottom-right corner, swipe up or inwards: Quick settings.
+    Corner,
+}
+
+/// Which edge gesture a touch beginning at monitor coordinates `(x, y)` can become.
+pub fn edge_gesture_at(width: i32, height: i32, scale: f32, x: i32, y: i32) -> Option<EdgeGesture> {
+    let zone = edge_zone(scale);
+    let (rx, ry) = ((width - x) as f32, (height - y) as f32);
+    let (right, bottom) = (rx >= 0.0 && rx <= zone, ry >= 0.0 && ry <= zone);
+    match (right, bottom) {
+        (true, true) => Some(EdgeGesture::Corner),
+        (true, false) => Some(EdgeGesture::Quick),
+        (false, true) => Some(EdgeGesture::Start),
+        (false, false) => None,
+    }
+}
+
+/// Whether movement `(dx, dy)` from the starting point has completed the edge gesture.
+pub fn edge_swipe(gesture: EdgeGesture, scale: f32, dx: i32, dy: i32) -> bool {
+    let threshold = EDGE_SWIPE * scale;
+    let (left, up) = (-(dx as f32), -(dy as f32));
+    match gesture {
+        EdgeGesture::Start => up >= threshold && up >= left.abs() * 0.5,
+        EdgeGesture::Quick => left >= threshold && left >= up.abs() * 0.5,
+        EdgeGesture::Corner => {
+            (up >= threshold && up >= left.abs() * 0.5)
+                || (left >= threshold && left >= up.abs() * 0.5)
+                || (up > 0.0 && left > 0.0 && up + left >= threshold)
+        }
+    }
+}
+
+/// True once a candidate edge gesture has clearly turned into an ordinary scroll or tap elsewhere.
+pub fn edge_abandoned(gesture: EdgeGesture, scale: f32, dx: i32, dy: i32) -> bool {
+    let limit = EDGE_ABANDON * scale;
+    let (left, up) = (-(dx as f32), -(dy as f32));
+    match gesture {
+        EdgeGesture::Start => up < 0.0 || (left.abs() > up && left.abs() > limit),
+        EdgeGesture::Quick => left < 0.0 || (up.abs() > left && up.abs() > limit),
+        EdgeGesture::Corner => up + left < 0.0 && up.abs().max(left.abs()) > limit,
+    }
+}
+
 /// How much of a screen's height is left above the keyboard on it, both as `left, top, right, bottom`.
 /// A small keyboard that floats somewhere, or one on another screen, takes nothing.
 pub fn above_keyboard(screen: (i32, i32, i32, i32), keyboard: (i32, i32, i32, i32)) -> i32 {
@@ -198,6 +258,33 @@ mod tests {
         let mut v = vec![1, 2, 3, 4];
         move_item(&mut v, 0, 2);
         assert_eq!(v, [2, 3, 1, 4]);
+    }
+    #[test]
+    fn edge_gestures_start_only_at_the_bottom_and_right_edges() {
+        let scale = 1.75;
+        assert_eq!(edge_gesture_at(1000, 800, scale, 500, 800 - 20), Some(EdgeGesture::Start));
+        assert_eq!(edge_gesture_at(1000, 800, scale, 1000 - 20, 400), Some(EdgeGesture::Quick));
+        assert_eq!(edge_gesture_at(1000, 800, scale, 1000 - 20, 800 - 20), Some(EdgeGesture::Corner));
+        assert_eq!(edge_gesture_at(1000, 800, scale, 500, 400), None);
+        assert_eq!(edge_gesture_at(1000, 800, scale, 1000, 800), Some(EdgeGesture::Corner));
+        // At 1.75x the zone is about 35 px and the swipe about 77 px.
+        assert_eq!(edge_gesture_at(1000, 800, scale, 500, 800 - 34), Some(EdgeGesture::Start));
+        assert_eq!(edge_gesture_at(1000, 800, scale, 500, 800 - 37), None);
+        assert!(edge_swipe(EdgeGesture::Start, scale, 0, -77));
+        assert!(!edge_swipe(EdgeGesture::Start, scale, 0, -76));
+        assert!(!edge_swipe(EdgeGesture::Start, scale, -90, -20));
+        assert!(edge_swipe(EdgeGesture::Start, scale, -20, -77));
+        assert!(edge_swipe(EdgeGesture::Quick, scale, -77, 0));
+        assert!(edge_swipe(EdgeGesture::Quick, scale, -77, -20));
+        assert!(!edge_swipe(EdgeGesture::Quick, scale, -10, -120));
+        assert!(edge_swipe(EdgeGesture::Corner, scale, 0, -77));
+        assert!(edge_swipe(EdgeGesture::Corner, scale, -77, 0));
+        assert!(edge_swipe(EdgeGesture::Corner, scale, -40, -40));
+        assert!(!edge_swipe(EdgeGesture::Corner, scale, 0, 100));
+        assert!(edge_abandoned(EdgeGesture::Start, scale, 40, 0));
+        assert!(!edge_abandoned(EdgeGesture::Start, scale, 4, -20));
+        assert!(edge_abandoned(EdgeGesture::Quick, scale, 0, 40));
+        assert!(!edge_abandoned(EdgeGesture::Quick, scale, -20, 4));
     }
     #[test]
     fn input_bounds_tightly_wraps_active_regions() {

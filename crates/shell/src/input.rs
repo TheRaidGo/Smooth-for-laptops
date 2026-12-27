@@ -14,7 +14,7 @@ use smooth_core::config::{Bar, Island};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::finger::{self, Finger, Lift, Step, Under};
 use smooth_core::i18n::tr;
-use smooth_core::layout::{drop_index, move_item};
+use smooth_core::layout::{drop_index, edge_abandoned, edge_gesture_at, edge_swipe, move_item, EdgeGesture};
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, taskbar, touchpad, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
@@ -55,6 +55,17 @@ pub struct Touching {
     on: Option<(Slot, Option<Place>)>,
     /// What it came down on is shown pressed.
     felt: bool,
+    /// This touch started in an edge strip and may become a system gesture.
+    edge: Option<EdgeGesture>,
+    edge_done: bool,
+}
+
+/// A finger that started on the separate edge window. There is no page underneath it.
+pub struct EdgeTouch {
+    win: isize,
+    start: (i32, i32),
+    gesture: EdgeGesture,
+    done: bool,
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -85,7 +96,13 @@ impl App {
             // Letting go ourselves also reports this, perhaps after the next press.
             Ev::Lost if !win::captured() => self.let_go(),
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
-            Ev::Touch(h, t, x, y) => self.touch(h, t, x, y),
+            Ev::Touch(h, t, x, y) => {
+                if self.screens.iter().any(|s| s.edge == h) {
+                    self.edge_touch(h, t, x, y);
+                } else {
+                    self.touch(h, t, x, y);
+                }
+            }
             Ev::Keyboard(h, at) => {
                 if let Some(n) = self.index(h) {
                     self.screens[n].make_room(at);
@@ -656,12 +673,86 @@ impl App {
 
     // Touch screens.
 
+    /// Touch that began on the invisible edge window. Only a qualifying swipe does anything; a
+    /// tap there is swallowed rather than passed to a program below.
+    fn edge_touch(&mut self, h: isize, t: Touch, sx: i32, sy: i32) {
+        let Some(n) = self.screens.iter().position(|s| s.edge == h) else { return };
+        let m = self.screens[n].m.clone();
+        if !self.screens[n].edges_on() {
+            self.edge_finger = None;
+            return;
+        }
+        if t == Touch::Down {
+            self.edge_finger = None;
+            if !matches!(self.grab, Grab::None) || self.finger.is_some() {
+                return;
+            }
+            if let Some(gesture) = edge_gesture_at(m.w, m.h, m.scale, sx - m.x, sy - m.y) {
+                self.edge_finger = Some(EdgeTouch { win: h, start: (sx, sy), gesture, done: false });
+            }
+            return;
+        }
+        let Some(e) = self.edge_finger.as_ref().filter(|e| e.win == h) else { return };
+        if e.done {
+            if matches!(t, Touch::Up | Touch::Lost) {
+                self.edge_finger = None;
+            }
+            return;
+        }
+        let (gesture, start) = (e.gesture, e.start);
+        match t {
+            Touch::Move => {
+                let (dx, dy) = (sx - start.0, sy - start.1);
+                if edge_swipe(gesture, m.scale, dx, dy) {
+                    if let Some(e) = &mut self.edge_finger {
+                        e.done = true;
+                    }
+                    self.edge_trigger(gesture, m.id);
+                } else if edge_abandoned(gesture, m.scale, dx, dy) {
+                    self.edge_finger = None;
+                }
+            }
+            Touch::Up => {
+                let (dx, dy) = (sx - start.0, sy - start.1);
+                self.edge_finger = None;
+                if edge_swipe(gesture, m.scale, dx, dy) {
+                    self.edge_trigger(gesture, m.id);
+                }
+            }
+            Touch::Lost | Touch::Down => self.edge_finger = None,
+        }
+    }
+
+    /// Opens or toggles what an edge gesture asks for on the screen where it happened.
+    fn edge_trigger(&mut self, gesture: EdgeGesture, monitor: isize) {
+        let (what, any) = match gesture {
+            EdgeGesture::Start => (What::Start, true),
+            EdgeGesture::Quick | EdgeGesture::Corner => (What::Quick(Quick::Main), false),
+        };
+        let open = self.shown.panel.as_ref().filter(|_| !self.soft).map(|p| (&p.what, p.monitor));
+        let choice = answer(open, &what, monitor, any);
+        match choice {
+            Answer::Close => self.close(true),
+            Answer::Open => self.open(what, Some(monitor), None),
+            Answer::Move => {
+                let before = self.before;
+                self.close(false);
+                self.before = before;
+                self.open(what, Some(monitor), None);
+            }
+        }
+    }
+
     /// A finger does what the mouse does, but it is only there while it presses: nothing lights up before, no preview
     /// opens because it was lifted there, and moving it scrolls.
     fn touch(&mut self, h: isize, t: Touch, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         let at = self.screens[n].desktop_point(sx, sy);
         let now = Instant::now();
+        let (m, scale, edges_on) = {
+            let s = &self.screens[n];
+            (s.m.clone(), s.m.scale, s.edges_on())
+        };
         if t == Touch::Down {
             self.finger_lost();
             // The mouse is busy.
@@ -677,40 +768,100 @@ impl App {
                 Some((slot, _)) if self.is_island(n, slot) => Under::Bar,
                 _ => Under::Page,
             };
-            self.finger = Some(Touching { win: h, finger: Finger::down(under, at, now), from: (sx, sy), on, felt: false });
+            let edge = edges_on.then(|| edge_gesture_at(m.w, m.h, m.scale, sx - m.x, sy - m.y)).flatten();
+            self.finger = Some(Touching { win: h, finger: Finger::down(under, at, now), from: (sx, sy), on, felt: false, edge, edge_done: false });
             self.finger_feels(Some(at));
             return self.later(Tick::Hold, finger::HOLD.as_millis() as u64);
         }
-        let Some(f) = self.finger.as_mut().filter(|f| f.win == h) else { return };
-        let (from, on) = (f.from, f.on);
+        if !self.finger.as_ref().is_some_and(|f| f.win == h) {
+            return;
+        }
+        let (from, on, edge, done) = {
+            let f = self.finger.as_ref().unwrap();
+            (f.from, f.on, f.edge, f.edge_done)
+        };
         match t {
             Touch::Down => {}
             Touch::Lost => self.finger_lost(),
             Touch::Move => {
-                let step = f.finger.moved(at, now);
-                if !f.finger.resting() {
+                let mut trigger = None;
+                let mut step = None;
+                let mut cancel = false;
+                {
+                    let f = self.finger.as_mut().unwrap();
+                    let mut candidate = false;
+                    if let Some(g) = f.edge {
+                        if f.edge_done {
+                            return;
+                        }
+                        let (dx, dy) = (sx - from.0, sy - from.1);
+                        if edge_swipe(g, scale, dx, dy) {
+                            f.edge_done = true;
+                            trigger = Some(g);
+                        } else if edge_abandoned(g, scale, dx, dy) {
+                            f.edge = None;
+                        } else {
+                            candidate = true;
+                            cancel = dx.abs() > 3 || dy.abs() > 3;
+                        }
+                    }
+                    if !candidate && trigger.is_none() {
+                        let moved = f.finger.moved(at, now);
+                        if !f.finger.resting() {
+                            cancel = true;
+                        }
+                        step = Some(moved);
+                    }
+                }
+                if cancel {
                     self.cancel(Tick::Hold);
                     self.finger_feels(None);
                 }
-                match step {
-                    Step::Nothing => {}
-                    Step::Take => {
-                        self.press(h, Button::Left, from.0, from.1);
-                        self.moved(h, sx, sy);
+                if let Some(g) = trigger {
+                    self.finger = None;
+                    self.edge_trigger(g, m.id);
+                    return;
+                }
+                if let Some(moved) = step {
+                    match moved {
+                        Step::Nothing => {}
+                        Step::Take => {
+                            self.press(h, Button::Left, from.0, from.1);
+                            self.moved(h, sx, sy);
+                        }
+                        Step::Follow => self.moved(h, sx, sy),
+                        Step::Scroll(by) => self.pan(n, on, by, false),
                     }
-                    Step::Follow => self.moved(h, sx, sy),
-                    Step::Scroll(by) => self.pan(n, on, by, false),
                 }
             }
             Touch::Up => {
-                let lift = f.finger.lift(now);
+                let lift = {
+                    let f = self.finger.as_mut().unwrap();
+                    if edge.is_some() && !done && ((sx - from.0).abs() > 4 || (sy - from.1).abs() > 4) {
+                        f.finger.spend();
+                    }
+                    f.finger.lift(now)
+                };
                 self.cancel(Tick::Hold);
                 self.finger_feels(None);
                 self.finger = None;
+                if let Some(g) = edge {
+                    if done {
+                        return;
+                    }
+                    let (dx, dy) = (sx - from.0, sy - from.1);
+                    if edge_swipe(g, scale, dx, dy) {
+                        self.edge_trigger(g, m.id);
+                        return;
+                    }
+                    if dx.abs() > 4 || dy.abs() > 4 {
+                        return;
+                    }
+                }
                 match lift {
                     Lift::Nothing => {}
                     Lift::Tap => {
-                        let field = on.and_then(|(s, p)| self.screens[n].spot(s, p?)).is_some_and(|(s, _)| matches!(s.act, Act::Field(_)));
+                        let field = self.finger_field(n, on);
                         self.click(h, Button::Left, from);
                         if field && self.st.field.is_some() && !self.run.hands_off && win::keyboard(h, true).is_ok() {
                             self.keyboard = Some(h);
@@ -724,6 +875,9 @@ impl App {
                 }
             }
         }
+    }
+    fn finger_field(&self, n: usize, on: Option<(Slot, Option<Place>)>) -> bool {
+        on.and_then(|(s, p)| self.screens[n].spot(s, p?)).is_some_and(|(s, _)| matches!(s.act, Act::Field(_)))
     }
     /// The finger has not moved for a while: what the right button would do, if that is anything.
     pub fn finger_held(&mut self) {

@@ -1,5 +1,6 @@
 ﻿//! Battery, power modes and plans, screen brightness.
 use crate::Post;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
@@ -10,6 +11,7 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Power::*;
+use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::SystemServices::{GUID_MAX_POWER_SAVINGS, GUID_MIN_POWER_SAVINGS, GUID_POWERSCHEME_PERSONALITY, GUID_TYPICAL_POWER_SAVINGS, NO_SUBGROUP_GUID};
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -87,6 +89,124 @@ fn set_overlay(m: Mode) -> bool {
 const SUB_ENERGYSAVER: GUID = GUID::from_u128(0xde830923_a562_41af_a086_e3a2c6bad2da);
 const ESBATTTHRESHOLD: GUID = GUID::from_u128(0xe69653ca_cf7f_4f05_aa73_cb833fa90ad4);
 
+/// Windows Energy Saver state (WNF `EnergySaverState`): 1 turns it on, 2 restores the default.
+const ENERGY_SAVER_WNF: u64 = 0x41C6_013D_A3BC_3075;
+const ENERGY_SAVER_DEFAULT: u32 = 2;
+const POWER_POLICY_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Power";
+const ENERGY_SAVER_VALUE: &str = "EnergySaverState";
+const ENERGY_SAVER_FILE: &str = "energy_saver_previous.txt";
+
+fn energy_saver_file() -> PathBuf {
+    crate::util::data_dir().join(ENERGY_SAVER_FILE)
+}
+
+fn energy_saver_value() -> u32 {
+    crate::util::reg_u32(HKEY_LOCAL_MACHINE, POWER_POLICY_KEY, ENERGY_SAVER_VALUE).unwrap_or(ENERGY_SAVER_DEFAULT)
+}
+
+/// Publishes `value` to the per-user WNF state that Windows Settings uses for Energy Saver.
+fn publish_energy_saver(value: u32) -> bool {
+    type PublishWnf = unsafe extern "system" fn(u64, *const core::ffi::c_void, *const u32, u32, *const core::ffi::c_void) -> i32;
+    static PUBLISH: OnceLock<Option<PublishWnf>> = OnceLock::new();
+    let Some(publish) = *PUBLISH.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let f = GetProcAddress(ntdll, s!("RtlPublishWnfStateData"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, PublishWnf>(f))
+    }) else {
+        return false;
+    };
+    let value = value;
+    // SAFETY: `value` is a valid 4-byte buffer for the duration of the call; the optional
+    // type id and explicit scope are null, which the API accepts for this WNF state.
+    unsafe { publish(ENERGY_SAVER_WNF, std::ptr::null(), &value, 4, std::ptr::null()) == 0 }
+}
+
+fn load_energy_saver_previous() -> Option<u32> {
+    let text = std::fs::read_to_string(energy_saver_file()).ok()?;
+    let value = text.trim().parse::<u32>().ok()?;
+    (value <= ENERGY_SAVER_DEFAULT).then_some(value)
+}
+
+fn save_energy_saver_previous(value: u32) -> bool {
+    let path = energy_saver_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    smooth_core::store::write_atomic(&path, format!("{value}\n").as_bytes()).is_ok()
+}
+
+fn clear_energy_saver_previous() {
+    let _ = std::fs::remove_file(energy_saver_file());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaverChange {
+    On,
+    Off,
+    Restore,
+}
+
+/// Remembers what Windows Energy Saver was doing before Smooth changed it.
+#[derive(Clone, Copy, Debug, Default)]
+struct EnergySaverToggle {
+    previous: Option<u32>,
+    /// Production workers keep the pending value on disk; pure tests leave it in memory.
+    sync: bool,
+}
+
+impl EnergySaverToggle {
+    fn loaded() -> Self {
+        Self { previous: load_energy_saver_previous(), sync: true }
+    }
+
+    /// Applies a change. `current` is read before switching on, and `publish` reports whether
+    /// Windows accepted the new WNF value. Returns `true` when there is nothing left to do.
+    fn apply(&mut self, change: SaverChange, current: impl FnOnce() -> u32, mut publish: impl FnMut(u32) -> bool) -> bool {
+        match change {
+            SaverChange::On => {
+                let had_previous = self.previous.is_some();
+                if !had_previous {
+                    let previous = current().min(ENERGY_SAVER_DEFAULT);
+                    self.previous = Some(previous);
+                    if self.sync {
+                        save_energy_saver_previous(previous);
+                    }
+                }
+                let ok = publish(1);
+                if !ok && !had_previous {
+                    self.previous = None;
+                    if self.sync {
+                        clear_energy_saver_previous();
+                    }
+                }
+                ok
+            }
+            SaverChange::Off | SaverChange::Restore => {
+                let Some(previous) = self.previous else { return true };
+                let ok = publish(previous);
+                if ok {
+                    self.previous = None;
+                    if self.sync {
+                        clear_energy_saver_previous();
+                    }
+                }
+                ok
+            }
+        }
+    }
+
+    fn set(&mut self, on: bool, current: impl FnOnce() -> u32, publish: impl FnMut(u32) -> bool) -> bool {
+        self.apply(if on { SaverChange::On } else { SaverChange::Off }, current, publish)
+    }
+}
+
+/// Puts back the Energy Saver state saved before Smooth turned it on. Safe to call when Smooth
+/// never changed it, after a crash, or on exit.
+pub fn restore_energy_saver() {
+    let mut toggle = EnergySaverToggle::loaded();
+    let _ = toggle.apply(SaverChange::Restore, || ENERGY_SAVER_DEFAULT, publish_energy_saver);
+}
+
 fn active_scheme() -> Option<GUID> {
     let mut p = std::ptr::null_mut();
     // SAFETY: `p` receives a `LocalAlloc`-allocated `GUID` pointer from `PowerGetActiveScheme` on success, which is dereferenced only when non-null and freed with `LocalFree`.
@@ -128,7 +248,8 @@ fn saver_targets(saved: &mut SaverThresholds, on: bool, current_dc: Option<u32>,
         (dc, Some(ac))
     }
 }
-fn set_saver(saved: &mut SaverThresholds, on: bool) {
+fn set_saver(saved: &mut SaverThresholds, energy: &mut EnergySaverToggle, on: bool) {
+    let _ = energy.set(on, energy_saver_value, publish_energy_saver);
     let Some(scheme) = active_scheme() else { return };
     let (mut dc_val, mut ac_val) = (0u32, 0u32);
     // SAFETY: `scheme`, `SUB_ENERGYSAVER`, and `ESBATTTHRESHOLD` are valid `GUID` references and `dc_val`/`ac_val` are valid mutable `u32` out-pointers for the duration of each call.
@@ -245,6 +366,7 @@ pub fn schemes(post: Post<(Option<Mode>, Vec<Plan>)>, failed: Post<()>) -> Sende
     let (tx, rx) = channel::<Pick>();
     crate::util::thread("schemes", move || {
         let mut saved = SaverThresholds::default();
+        let mut energy = EnergySaverToggle::loaded();
         // Mode shortcuts depend on the type of plan shown when clicked. If Windows changed
         // it independently, set_mode rejects the stale click and the next reading corrects it.
         let mut shown = Vec::new();
@@ -256,7 +378,7 @@ pub fn schemes(post: Post<(Option<Mode>, Vec<Plan>)>, failed: Post<()>) -> Sende
                     Pick::Mode(m) => set_mode(m, &shown),
                     Pick::Plan(id) => set_plan(id),
                     Pick::Saver(on) => {
-                        set_saver(&mut saved, on);
+                        set_saver(&mut saved, &mut energy, on);
                         true
                     }
                 };
@@ -587,6 +709,38 @@ mod tests {
         assert!(!bat(true, false, 100).optimized_charging());
         assert!(!bat(false, false, 80).optimized_charging());
     }
+    #[test]
+    fn energy_saver_remembers_and_restores_windows_state() {
+        let mut t = EnergySaverToggle::default();
+        let mut calls = vec![];
+        assert!(t.set(true, || 2, |v| { calls.push(v); true }));
+        assert_eq!(t.previous, Some(2));
+        // A repeated on keeps the original state and only republishes 1.
+        assert!(t.set(true, || 1, |v| { calls.push(v); true }));
+        assert_eq!(t.previous, Some(2));
+        assert!(t.set(false, || 2, |v| { calls.push(v); true }));
+        assert_eq!(calls, vec![1, 1, 2]);
+        assert_eq!(t.previous, None);
+        // Turning off when Smooth never changed anything leaves Windows alone.
+        assert!(t.set(false, || 2, |v| { calls.push(v); true }));
+        assert_eq!(calls, vec![1, 1, 2]);
+        // Restoring after a crash uses the remembered value.
+        let mut crashed = EnergySaverToggle { previous: Some(1), sync: false };
+        assert!(crashed.apply(SaverChange::Restore, || 2, |v| { calls.push(v); true }));
+        assert_eq!(calls, vec![1, 1, 2, 1]);
+        // A failed WNF publication does not leave a pending restore behind.
+        let mut failed = EnergySaverToggle::default();
+        assert!(!failed.set(true, || 2, |_| false));
+        assert_eq!(failed.previous, None);
+        assert!(failed.set(false, || 2, |_| panic!("nothing pending")));
+        // A failed restore keeps the pending value for the next attempt.
+        let mut retry = EnergySaverToggle { previous: Some(2), sync: false };
+        assert!(!retry.set(false, || 2, |_| false));
+        assert_eq!(retry.previous, Some(2));
+        assert!(retry.set(false, || 2, |_| true));
+        assert_eq!(retry.previous, None);
+    }
+
     #[test]
     fn saver_targets_remembers_and_restores_thresholds() {
         let mut saved = SaverThresholds::default();

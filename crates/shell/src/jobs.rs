@@ -28,6 +28,7 @@ pub enum Msg {
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
+    Headphones(os::headphones::State),
     Screens(Vec<os::power::Screen>),
     PowerFailed(()),
     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),

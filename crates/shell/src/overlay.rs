@@ -15,6 +15,7 @@ use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
 use smooth_platform::util::Monitor;
 use smooth_platform::wins::Landing;
+use smooth_core::layout::edge_zone;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -134,6 +135,8 @@ pub struct Overlay {
     pub ctx: Ctx,
     pub show: isize,
     pub input: isize,
+    /// Transparent to mouse, receives touch only in the bottom/right edge strips.
+    pub edge: isize,
     pub input_bounds: (i32, i32, i32, i32),
     gfx: Rc<Gfx>,
     _target: DesktopWindowTarget,
@@ -175,18 +178,27 @@ pub struct Overlay {
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
+    /// Touch edge gestures are wanted on this screen.
+    edge_on: bool,
+    edge_shown: bool,
+    edge_zone_px: i32,
     hide_at: Option<Instant>,
 }
 
 impl Overlay {
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
-        Self::inside(gfx, st, m, show, input).inspect_err(|_| {
+        let edge = win::edge(m.x, m.y, m.w, m.h, input).inspect_err(|_| {
+            win::destroy(input);
+            win::destroy(show);
+        })?;
+        Self::inside(gfx, st, m, show, input, edge).inspect_err(|_| {
+            win::destroy(edge);
             win::destroy(input);
             win::destroy(show);
         })
     }
-    fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
+    fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize, edge: isize) -> Result<Overlay> {
         let scale = m.scale * st.cfg.general.size.factor();
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
@@ -207,6 +219,7 @@ impl Overlay {
             scale,
             show,
             input,
+            edge,
             input_bounds: (0, 0, 1, 1),
             gfx: gfx.clone(),
             _target: target,
@@ -239,6 +252,9 @@ impl Overlay {
             alone: false,
             unseen: false,
             kept_off: false,
+            edge_on: false,
+            edge_shown: false,
+            edge_zone_px: 0,
             hide_at: None,
         };
         win::visible(show, true);
@@ -659,6 +675,22 @@ impl Overlay {
             win::region(self.input, (bounds.0, bounds.1), &v);
             self.region = v;
         }
+        let edge_on = self.edge_on && !self.kept_off;
+        if edge_on {
+            let w = edge_zone(self.m.scale).round().clamp(8.0, 96.0) as i32;
+            if self.edge_zone_px != w {
+                let (mw, mh) = (self.m.w, self.m.h);
+                win::region(self.edge, (0, 0), &[(0, mh - w, mw, mh, 0), (mw - w, 0, mw, mh, 0)]);
+                self.edge_zone_px = w;
+            }
+        }
+        if edge_on != self.edge_shown {
+            self.edge_shown = edge_on;
+            win::visible(self.edge, edge_on);
+            if edge_on {
+                win::order_edge(self.edge, self.input);
+            }
+        }
     }
 
     /// The part between the middle of an island and the edge of the screen. It belongs to the island
@@ -825,10 +857,16 @@ impl Overlay {
         win::visible(self.show, true);
         win::raise(self.show);
         win::raise(self.input);
+        if self.edge_shown {
+            win::order_edge(self.edge, self.input);
+        }
     }
     /// Leave the edge to what is full screen: neither the pointer nor clicks end up with us there.
-    pub fn keep_off(&mut self, st: &State, on: bool) {
-        if std::mem::replace(&mut self.kept_off, on) != on {
+    pub fn keep_off(&mut self, st: &State, on: bool, edge_on: bool) {
+        let changed = std::mem::replace(&mut self.kept_off, on) != on;
+        let edge_changed = self.edge_on != edge_on;
+        self.edge_on = edge_on;
+        if changed || edge_changed {
             self.mask(st);
         }
     }
@@ -843,6 +881,10 @@ impl Overlay {
             self.hide_at = Some(Instant::now() + time);
         }
         let _ = self.touch.at(x * self.scale, if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 } else { 0.0 }, time);
+    }
+    /// The touch screen edge swipes that belong to Smooth while it replaces the taskbar.
+    pub fn edges_on(&self) -> bool {
+        self.edge_on && !self.kept_off
     }
     /// An island rises to meet the pointer.
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
@@ -917,8 +959,16 @@ impl Overlay {
         }
     }
     /// For games: not even the thread at the edge stays.
-    pub fn vanish(&self, gone: bool) {
+    pub fn vanish(&mut self, gone: bool) {
         win::visible(self.input, !gone);
+        let edge_visible = !gone && self.edge_on && !self.kept_off;
+        if edge_visible != self.edge_shown {
+            self.edge_shown = edge_visible;
+            win::visible(self.edge, edge_visible);
+        }
+        if edge_visible {
+            win::order_edge(self.edge, self.input);
+        }
     }
 
     /// Finish what was scheduled. Returns when to look again.
@@ -974,6 +1024,9 @@ impl Overlay {
         } else if !self.kept_off {
             win::raise(self.input);
         }
+        if self.edge_shown {
+            win::order_edge(self.edge, self.input);
+        }
     }
 }
 
@@ -983,6 +1036,7 @@ impl Drop for Overlay {
         self.strip = None;
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);
+        win::destroy(self.edge);
         win::destroy(self.input);
         win::destroy(self.show);
     }

@@ -136,6 +136,8 @@ thread_local! {
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
     /// Who tells us about the keyboard on the screen, for each window that has asked for it.
     static PANES: RefCell<Vec<(isize, IFrameworkInputPane, u32)>> = const { RefCell::new(Vec::new()) };
+    /// Invisible windows that only catch touch gestures at the screen edges.
+    static EDGES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
 pub const WAKE: u32 = WM_APP + 1;
@@ -263,6 +265,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return LRESULT(1);
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            // The edge window only hears fingers; the mouse goes to whatever is underneath.
+            // Touch hit-testing does not put the mouse cursor on the finger, so checking the cursor
+            // lets HTTRANSPARENT apply only while a mouse is actually at this point.
+            WM_NCHITTEST if EDGES.with_borrow(|v| v.contains(&me)) => {
+                let mut p = POINT::default();
+                let cursor_here = GetCursorPos(&mut p).is_ok() && (p.x - x).abs() <= 1 && (p.y - y).abs() <= 1;
+                return LRESULT(if cursor_here { HTTRANSPARENT as isize } else { HTCLIENT as isize });
+            }
             // Answered here, a finger does not come back as a mouse that stays where it was lifted.
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP if finger(w) => {
                 let flags = (w.0 >> 16) as u32;
@@ -367,6 +377,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_ENDSESSION if w.0 != 0 => {
                 smooth_platform::happ::restore();
                 smooth_platform::touchpad::give_back();
+                smooth_platform::power::restore_energy_saver();
+                smooth_platform::touchgesture::restore();
                 smooth_platform::taskbar::give_back(std::time::Duration::from_secs(2));
                 smooth_platform::theme::give_back(std::time::Duration::from_secs(2));
             }
@@ -432,6 +444,35 @@ pub fn host() -> Result<isize> {
     }
 }
 
+/// Whether this computer has a touch screen at all.
+pub fn has_touch() -> bool {
+    unsafe {
+        let max = GetSystemMetrics(SM_MAXIMUMTOUCHES);
+        let digitizer = GetSystemMetrics(SM_DIGITIZER);
+        max > 0 && digitizer & (0x01 | 0x02) != 0
+    }
+}
+
+/// A monitor-wide invisible window behind the input window that only takes touch input in the
+/// bottom and right screen edges. Mouse input passes through it (`WM_NCHITTEST`).
+pub fn edge(x: i32, y: i32, w: i32, h: i32, below: isize) -> Result<isize> {
+    unsafe {
+        let hi = GetModuleHandleW(None)?;
+        let common = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let edge = CreateWindowExW(common, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
+        SetWindowRgn(edge, Some(CreateRectRgn(0, 0, 0, 0)), false);
+        let _ = SetPropW(edge, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
+        let on = BOOL(1);
+        use windows::Win32::Graphics::Dwm::*;
+        let _ = DwmSetWindowAttribute(edge, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+        // Just behind the input window, still above ordinary windows.
+        let _ = SetWindowPos(edge, Some(hwnd(below)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        let raw = id(edge);
+        EDGES.with_borrow_mut(|v| v.push(raw));
+        Ok(raw)
+    }
+}
+
 /// A pair of windows for one screen: one covering it that shows things and lets every click through,
 /// and one invisible window sized tightly to its active region so fullscreen detectors (such as live
 /// wallpaper engines and Windows itself) do not mistake a focused panel for a fullscreen app.
@@ -493,7 +534,14 @@ pub fn raise(h: isize) {
         let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
+/// Keep the touch edge window just below the input window (which receives UI clicks first).
+pub fn order_edge(edge: isize, input: isize) {
+    unsafe {
+        let _ = SetWindowPos(hwnd(edge), Some(hwnd(input)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
 pub fn destroy(h: isize) {
+    EDGES.with_borrow_mut(|v| v.retain(|e| *e != h));
     let gone: Vec<_> = PANES.with_borrow_mut(|all| all.extract_if(.., |p| p.0 == h).collect());
     unsafe {
         for (_, pane, cookie) in gone {

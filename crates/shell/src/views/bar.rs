@@ -12,6 +12,8 @@ use smooth_core::devices::{self, Device, Kind as DeviceKind};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, span, tr, weekday_short};
 use smooth_core::{rect, Rect};
+use smooth_platform::headphones::AncMode;
+use std::time::{Duration, Instant};
 
 pub const H: f32 = 40.0;
 pub const PILL_H: f32 = 46.0;
@@ -128,6 +130,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 [a] => (format!("{}: {}", a.title, doing(a.phase)), Act::Agent(a.id.clone())),
                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
             },
+            Pill::Anc(mode) => (format!("{}: {}", tr("Noise cancellation"), tr(mode.label_key())), Act::ShowAnc),
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
@@ -780,6 +783,77 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(12.0);
             f.sized(&percent(v), "100%", 13.0, 600, c.text);
             f.gap(16.0);
+        }
+        Pill::Anc(mode) => {
+            let now = Instant::now();
+            let (started, until) = st.anc_flash.filter(|f| f.mode == mode).map_or((now, now + Duration::from_millis(1)), |f| (f.started, f.until));
+            let total = until.saturating_duration_since(started).as_secs_f32().max(0.001);
+            let elapsed = now.saturating_duration_since(started).as_secs_f32().clamp(0.0, total);
+            let t_ms = if st.look.animations { elapsed * 1000.0 } else { 430.0 };
+            let intro = if st.look.animations { (elapsed / 0.18).clamp(0.0, 1.0) } else { 1.0 };
+            let eased = 1.0 - (1.0 - intro).powi(3);
+            let fade = if st.look.animations { ((total - elapsed) / 0.25).clamp(0.0, 1.0) } else { 1.0 };
+            let alpha = (0.15 + 0.85 * eased) * fade;
+            let slide = (1.0 - eased) * 4.0;
+            let tone = match mode {
+                AncMode::Off => c.dim,
+                AncMode::Transparency => c.accent.mix(c.good, 0.35),
+                AncMode::Smart => c.accent,
+                AncMode::Light => c.accent.mix(c.good, 0.18),
+                AncMode::Medium => c.accent,
+                AncMode::Deep => c.accent.mix(c.warn, 0.25),
+            };
+            let energy: f32 = match mode {
+                AncMode::Off => 0.16,
+                AncMode::Transparency => 0.56,
+                AncMode::Smart => 0.96,
+                AncMode::Light => 0.44,
+                AncMode::Medium => 0.7,
+                AncMode::Deep => 0.86,
+            };
+            let title = tr(mode.label_key());
+            let sub = tr("Noise cancellation");
+            let w = f.sh.measure(title, 13.5, 600, None).0.max(f.sh.measure(sub, 10.5, 500, None).0).clamp(92.0, 168.0).ceil() + 2.0;
+            f.gap(8.0);
+            f.add(42.0, |ui, r| {
+                let (cx, cy) = (r.cx(), r.cy());
+                for i in 0..2 {
+                    let cycle = ((t_ms / 760.0) + i as f32 * 0.5).fract();
+                    let radius = 13.0 + 7.0 * cycle;
+                    let a = (1.0 - cycle) * 0.62 * alpha * energy.max(0.45);
+                    ui.p.stroke(rect(cx - radius, cy - radius, radius * 2.0, radius * 2.0), radius, 1.3, tone.alpha(a));
+                }
+                let pulse = 0.5 + 0.5 * (t_ms * 0.0085).sin();
+                let badge = 13.2 + 0.8 * pulse * energy;
+                ui.p.circle(cx, cy, badge + 2.4, tone.alpha(0.16 * alpha));
+                let (bg, fg) = if mode == AncMode::Off { (c.track, c.dim) } else { (tone, c.on_accent) };
+                ui.p.circle(cx, cy, badge, bg.alpha(alpha));
+                ui.p.icon(g::HEADPHONES, r, 16.0, fg.alpha(alpha));
+            });
+            f.gap(6.0);
+            // The wave sits in the middle of the pill, between the badge and the mode name.
+            f.add(86.0, |ui, r| {
+                let area = rect(r.x, r.cy() - 10.5, r.w, 21.0);
+                let phase = t_ms * (0.0042 + energy * 0.0028);
+                let shape = |freq: f32, shift: f32, amp: f32| -> [f32; 32] {
+                    std::array::from_fn(|i| {
+                        let x = i as f32 / 31.0;
+                        let taper = (x * std::f32::consts::PI).sin().max(0.0).powf(0.65);
+                        let v = (x * std::f32::consts::TAU * freq + phase + shift).sin() * amp * taper;
+                        0.5 + v * 0.48
+                    })
+                };
+                let back = shape(1.15, 0.9, 0.55 * energy.max(0.5));
+                let front = shape(1.75, 0.0, 0.95 * energy.max(0.45));
+                ui.p.chart(area, &back, 1.3, tone.alpha(0.36 * alpha), false);
+                ui.p.chart(area, &front, 2.0, tone.alpha(0.95 * alpha), false);
+            });
+            f.gap(10.0);
+            f.add(w, |ui, r| {
+                ui.text(title, rect(r.x, r.y + 6.5 + slide, r.w, 19.0), 13.5, 600, c.text.alpha(alpha));
+                ui.text(sub, rect(r.x, r.y + 24.0 + slide, r.w, 15.0), 10.5, 500, tone.alpha((0.9 * alpha).min(1.0)));
+            });
+            f.gap(14.0);
         }
         Pill::Next(start, title) => {
             let min = (start - st.now + 59) / 60;

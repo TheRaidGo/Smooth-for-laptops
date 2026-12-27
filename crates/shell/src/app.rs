@@ -24,7 +24,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, keys, media, net, notify, power, taskbar, theme, touchpad, tray, util, wins};
+use smooth_platform::{audio, headphones, keys, media, net, notify, power, taskbar, theme, touchpad, tray, util, wins};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -44,6 +44,8 @@ pub enum Tick {
     Stats,
     /// Something the pill shows has run out.
     Pill,
+    /// Repaint the headphone mode animation in the pill.
+    Anc,
     Windows,
     /// Is anything covering a screen?
     Look,
@@ -134,6 +136,7 @@ pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
+    pub headphones: Sender<headphones::Cmd>,
     /// While something needs them.
     pub notes: Option<Sender<notify::Cmd>>,
     pub light: Sender<power::Cmd>,
@@ -194,6 +197,8 @@ pub struct App {
     pub switch_cursor: Option<(i32, i32)>,
     /// The finger on a touch screen.
     pub finger: Option<crate::input::Touching>,
+    /// The finger on the invisible edge-gesture window.
+    pub edge_finger: Option<crate::input::EdgeTouch>,
     /// The window for which the keyboard on the screen was called.
     pub keyboard: Option<isize>,
     /// Parts of a wheel step not used yet.
@@ -224,6 +229,8 @@ pub struct App {
     woke: bool,
     /// The player whose sound moves the bars.
     listening: Option<String>,
+    /// The last headphone monitoring demand sent to the worker.
+    headphone_monitor: Option<headphones::Monitor>,
     used: (String, i64),
     /// The last notification shown, and when.
     said: (String, Instant),
@@ -268,6 +275,8 @@ fn power_source_changed(before: Option<power::Battery>, after: Option<power::Bat
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
+        // A crash or forced end may have left Windows Energy Saver on after Smooth turned it on.
+        power::restore_energy_saver();
         let cfg = Config::load(&file("config.toml"));
         let look = util::system_look();
         win::register()?;
@@ -289,6 +298,7 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
+            headphones: headphones::start(link.post(Msg::Headphones)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             light: power::brightness(link.post(Msg::Screens)),
             power: power::schemes(link.post(Msg::Schemes), link.post(Msg::PowerFailed)),
@@ -321,6 +331,7 @@ impl App {
             last: (0, 0),
             switch_cursor: None,
             finger: None,
+            edge_finger: None,
             keyboard: None,
             key_used: false,
             turned: 0,
@@ -340,6 +351,7 @@ impl App {
             visible: true,
             woke: false,
             listening: None,
+            headphone_monitor: None,
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
@@ -522,6 +534,27 @@ impl App {
     fn bar_visible(&self) -> bool {
         self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here)
     }
+    /// Whether a supported model is present among the active audio outputs.
+    fn headphones_connected(&self) -> bool {
+        self.st.sound.devices.iter().any(|d| headphones::is_supported_name(&d.model) || headphones::is_supported_name(&d.name))
+    }
+    /// What the headphone worker should be watching right now. It gets no timer and no open port
+    /// while the earbuds are disconnected or while nothing can show the pill.
+    fn headphone_monitor_state(&self) -> headphones::Monitor {
+        headphones::Monitor {
+            connected: self.headphones_connected(),
+            active: self.visible && !self.game,
+            fast: matches!(self.panel(), Some(What::Quick(Quick::Sound))),
+            slow: self.st.saving() || self.on_battery(),
+        }
+    }
+    fn sync_headphones(&mut self) {
+        let want = self.headphone_monitor_state();
+        if self.headphone_monitor != Some(want) {
+            self.headphone_monitor = Some(want);
+            let _ = self.to.headphones.send(headphones::Cmd::Monitor(want));
+        }
+    }
     /// Background work that keeps the radio or disk awake can wait longer on battery and in saving mode.
     fn background_ms(&self, ms: u64) -> u64 {
         if self.st.saving() {
@@ -591,7 +624,13 @@ impl App {
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.level.map(|l| l.1), self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [
+            self.st.level.map(|l| l.1),
+            self.st.anc_flash.map(|f| f.until),
+            self.st.toast.as_ref().map(|t| t.until),
+            self.st.code.as_ref().map(|c| c.until),
+            self.st.shot.map(|s| s.until),
+        ];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -611,6 +650,7 @@ impl App {
                 }
             }
         }
+        self.sync_headphones();
     }
 
     fn tick(&mut self, t: Tick) {
@@ -670,6 +710,24 @@ impl App {
                 }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
+            }
+            Tick::Anc => {
+                let now = Instant::now();
+                if !self.visible {
+                    if self.st.anc_flash.take().is_some() {
+                        self.dirty |= topic::PILL;
+                    }
+                } else if let Some(f) = self.st.anc_flash {
+                    if now >= f.until {
+                        self.st.anc_flash = None;
+                        self.dirty |= topic::PILL;
+                    } else if self.motion.reduced {
+                        self.at(Tick::Anc, f.until);
+                    } else {
+                        self.dirty |= topic::PILL;
+                        self.after(Tick::Anc, 33);
+                    }
+                }
             }
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
@@ -931,9 +989,11 @@ impl App {
                     self.wake_timers();
                 } else if !on && was {
                     // Nothing on screen is seen while the display is off or the session is locked.
-                    for t in [Tick::Minute, Tick::Second, Tick::Look, Tick::Agents, Tick::Limits, Tick::Devices] {
+                    for t in [Tick::Minute, Tick::Second, Tick::Look, Tick::Agents, Tick::Limits, Tick::Devices, Tick::Anc] {
                         self.cancel(t);
                     }
+                    self.st.anc_flash = None;
+                    self.dirty |= topic::PILL;
                 }
                 self.demand();
             }
@@ -1116,6 +1176,22 @@ impl App {
                 if st.net != n {
                     st.net = n;
                     self.dirty |= topic::NET;
+                }
+            }
+            Msg::Headphones(h) => {
+                let before = st.headphones.mode;
+                let (after, supported, busy) = (h.mode, h.supported, h.busy);
+                if st.headphones != h {
+                    st.headphones = h;
+                    self.dirty |= topic::NET;
+                }
+                if let (Some(old), Some(new)) = (before, after) {
+                    if old != new && supported && !busy {
+                        self.start_anc_flash(new);
+                    }
+                } else if after.is_none() && st.anc_flash.is_some() {
+                    st.anc_flash = None;
+                    self.dirty |= topic::PILL;
                 }
             }
             Msg::Screens(v) => {
@@ -1451,7 +1527,9 @@ impl App {
         };
         let bounds_ok = self.screens.iter().all(|s| {
             let (bx, by, bw, bh) = s.input_bounds;
-            win::matches_rect(s.show, s.m.x, s.m.y, s.m.w, s.m.h) && win::matches_rect(s.input, s.m.x + bx, s.m.y + by, bw, bh)
+            win::matches_rect(s.show, s.m.x, s.m.y, s.m.w, s.m.h)
+                && win::matches_rect(s.input, s.m.x + bx, s.m.y + by, bw, bh)
+                && win::matches_rect(s.edge, s.m.x, s.m.y, s.m.w, s.m.h)
         });
         if same && bounds_ok {
             let woke = std::mem::take(&mut self.woke);
@@ -1540,6 +1618,12 @@ impl App {
         self.take_keys();
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
+        let edges = on && g.replace_taskbar && win::has_touch();
+        if edges {
+            smooth_platform::touchgesture::suppress();
+        } else {
+            smooth_platform::touchgesture::restore();
+        }
         if on && g.replace_taskbar {
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -1705,7 +1789,7 @@ impl App {
                 self.take_over();
                 self.wake_timers();
             }
-            for s in &self.screens {
+            for s in &mut self.screens {
                 s.vanish(game);
             }
             self.dirty |= topic::CLOCK;
@@ -1737,7 +1821,8 @@ impl App {
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id) || self.game && self.covered.is_empty();
-            self.screens[n].keep_off(&self.st, full);
+            let edges = !full && !self.run.trial && self.st.cfg.general.replace_taskbar && win::has_touch();
+            self.screens[n].keep_off(&self.st, full, edges);
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
@@ -1777,7 +1862,12 @@ impl App {
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now);
-        st.level.is_some_and(|l| l.1 > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
+        st.level.is_some_and(|l| l.1 > now)
+            || !full
+                && (shot
+                    || st.toast.as_ref().is_some_and(|t| t.until > now)
+                    || st.anc_flash.is_some_and(|f| f.until > now)
+                    || code)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -1894,7 +1984,7 @@ impl App {
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
         if self.game && matches!(what, What::Start | What::Switcher) {
-            if let Some(screen) = self.screen(monitor) {
+            if let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == monitor) {
                 screen.vanish(false);
             }
         }
@@ -2031,7 +2121,7 @@ impl App {
         }
         self.before = 0;
         if self.game {
-            if let Some(screen) = self.screen(p.monitor) {
+            if let Some(screen) = self.screens.iter_mut().find(|s| s.m.id == p.monitor) {
                 screen.vanish(true);
             }
         }
@@ -2100,6 +2190,22 @@ impl App {
     }
     pub fn quiet(&self) -> bool {
         self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
+    }
+    /// Begin the pill's short headphone mode animation and its repaint timer.
+    fn start_anc_flash(&mut self, mode: os::headphones::AncMode) {
+        let now = Instant::now();
+        let duration = if self.motion.reduced { Duration::from_millis(1400) } else { Duration::from_millis(1900) };
+        self.st.anc_flash = Some(AncFlash { mode, started: now, until: now + duration });
+        self.dirty |= topic::PILL;
+        for s in &self.screens {
+            s.land(Island::Pill, self.motion);
+        }
+        self.cancel(Tick::Anc);
+        if self.motion.reduced {
+            self.at(Tick::Anc, now + duration);
+        } else {
+            self.after(Tick::Anc, 33);
+        }
     }
     /// Let the pill say something.
     pub fn toast(&mut self, n: notify::Note) {
@@ -2502,6 +2608,8 @@ impl App {
         self.save();
         audio::stop_listening();
         smooth_platform::happ::restore();
+        power::restore_energy_saver();
+        smooth_platform::touchgesture::restore();
         touchpad::give_back();
         keys::stop();
         tray::stop();

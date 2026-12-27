@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, keys, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, headphones, keys, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 
@@ -292,6 +292,23 @@ impl App {
             Act::HappRefresh => {
                 let _ = self.to.net.send(net::Cmd::HappRefresh);
             }
+            Act::Anc(mode) => {
+                // Tapping the mode that is already on would wake the earbuds for nothing.
+                if self.st.headphones.supported && !self.st.headphones.busy && self.st.headphones.mode != Some(mode) {
+                    self.st.headphones.busy = true;
+                    self.st.headphones.error = None;
+                    let _ = self.to.headphones.send(headphones::Cmd::Set(mode));
+                    self.dirty |= topic::NET;
+                }
+            }
+            Act::AncToggle => {
+                self.st.anc_open = !self.st.anc_open;
+                self.dirty |= topic::NET;
+            }
+            Act::ShowAnc => {
+                self.st.anc_open = true;
+                self.open(What::Quick(Quick::Sound), Some(at.monitor), None);
+            }
             Act::Lang(hkl) => {
                 if self.st.kbd_layouts.is_empty() {
                     self.st.kbd_layouts = keys::keyboard_layouts();
@@ -306,6 +323,9 @@ impl App {
             Act::Bluetooth(on) => {
                 self.st.net.bluetooth = Some(on);
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
+                if on {
+                    let _ = self.to.headphones.send(headphones::Cmd::Refresh);
+                }
                 self.dirty |= topic::NET;
             }
             Act::Connect(ssid, ask) => {
@@ -325,6 +345,10 @@ impl App {
             Act::Output(id) => {
                 self.st.sound.device.clone_from(&id);
                 let _ = self.to.audio.send(audio::Cmd::Device(id));
+                self.dirty |= topic::SOUND;
+            }
+            Act::Spatial(kind) => {
+                let _ = self.to.audio.send(audio::Cmd::Spatial(kind));
                 self.dirty |= topic::SOUND;
             }
             Act::Mixer => {

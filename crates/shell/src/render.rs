@@ -203,7 +203,17 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             What::Quick(Quick::Main)
         }
-        "sound" => What::Quick(Quick::Sound),
+        "sound" | "sound-anc" => {
+            st.headphones = os::headphones::State {
+                device: "realme Buds Air8".into(),
+                supported: true,
+                mode: Some(os::headphones::AncMode::Smart),
+                busy: false,
+                error: None,
+            };
+            st.anc_open = name == "sound-anc";
+            What::Quick(Quick::Sound)
+        }
         "vpn" => What::Quick(Quick::Vpn),
         "power" => What::Quick(Quick::Power),
         "power-performance" | "power-saver" => {
@@ -239,6 +249,21 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     "volume" => st.level = Some((Level::Volume, soon)),
                     "brightness" => (st.level, st.light) = (Some((Level::Brightness, soon)), 0.6),
                     "timer" => st.timer = Some(Timer { total: 1500, ends: Instant::now() + Duration::from_secs(1112), paused: None, focus: true }),
+                    "anc" => {
+                        st.headphones = os::headphones::State {
+                            device: "realme Buds Air8".into(),
+                            supported: true,
+                            mode: Some(os::headphones::AncMode::Smart),
+                            busy: false,
+                            error: None,
+                        };
+                        let now = Instant::now();
+                        st.anc_flash = Some(AncFlash {
+                            mode: os::headphones::AncMode::Smart,
+                            started: now - Duration::from_millis(520),
+                            until: now + Duration::from_millis(1380),
+                        });
+                    }
                     _ => {}
                 }
                 st.cfg.alerts.agents = Agents::All;
@@ -594,14 +619,15 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         can_seek: true,
         sources: 2,
     });
-    let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
+    let dev = |id: &str, name: &str, model: &str, h| os::audio::Device { id: id.into(), name: name.into(), model: model.into(), headphones: h };
     let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
     st.sound = os::audio::Sound {
         volume: 0.62,
         muted: false,
         device: "a".into(),
-        devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
+        devices: vec![dev("a", "Headphones", "realme Buds Air8", true), dev("b", "Desk speakers", "Desk speakers", false)],
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
+        spatial: Default::default(),
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
     let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery, kind: Default::default() };

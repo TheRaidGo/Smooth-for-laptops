@@ -1,10 +1,12 @@
 //! Quick settings: what the status island grows into.
 use super::bar::{battery_color, battery_glyph, device_look, net_glyph, percent, volume_glyph};
+use crate::flags;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::devices::Device;
 use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
+use smooth_platform::headphones::AncMode;
 use smooth_platform::power::Mode;
 use std::rc::Rc;
 
@@ -13,6 +15,38 @@ const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
 /// The height of a line of wireless devices, which holds two.
 const DEVICE_H: f32 = 34.0;
+const SPATIAL_ROW_H: f32 = 40.0;
+const ANC_SUMMARY_H: f32 = 44.0;
+const ANC_ROW_H: f32 = 38.0;
+
+fn anc_section_height(st: &State) -> f32 {
+    let hp = &st.headphones;
+    if !hp.supported {
+        return 0.0;
+    }
+    let mut h = 12.0 + ANC_SUMMARY_H;
+    if st.anc_open {
+        h += 8.0 + ANC_ROW_H * 2.0 + 6.0;
+        if hp.error.is_some() {
+            h += 6.0 + 22.0;
+        }
+    }
+    h
+}
+
+fn spatial_section_height(st: &State) -> f32 {
+    let sp = &st.sound.spatial;
+    let body = if sp.supported {
+        sp.options.len() as f32 * SPATIAL_ROW_H + if sp.error.is_some() { 22.0 } else { 0.0 }
+    } else {
+        32.0
+    };
+    12.0 + 28.0 + body + 12.0
+}
+
+fn sound_body_height(st: &State) -> f32 {
+    28.0 + st.sound.devices.len() as f32 * 44.0 + anc_section_height(st) + spatial_section_height(st) + 28.0 + 4.0 + session_height(st)
+}
 
 fn vpn_body_height(st: &State) -> f32 {
     let mut h = 0.0;
@@ -80,7 +114,7 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Vpn => (PAD * 2.0 + 48.0 + vpn_body_height(st)).min(620.0).max(180.0),
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
-        Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
+        Quick::Sound => (PAD * 2.0 + 48.0 + sound_body_height(st)).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 128.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
     };
     (W, h.min(ctx.h - 24.0))
@@ -116,7 +150,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
             let mut a = a;
             head(ui, &mut a, tr("Sound"), None);
             let st = ui.st;
-            ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
+            ui.out.body = Some((a, sound_body_height(st)));
         }
         Quick::Power => power(ui, a),
     }
@@ -136,6 +170,11 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
 /// A wide tile: the left part switches, the arrow leads further.
 #[allow(clippy::too_many_arguments)]
 fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act: Act, more: Option<Act>) {
+    wide_with_flag(ui, r, glyph, title, sub, None, on, act, more);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wide_with_flag(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, flag: Option<&str>, on: bool, act: Act, more: Option<Act>) {
     let c = ui.c;
     ui.p.fill(r, 17.0, if on { c.accent.alpha(0.24) } else { c.card });
     let s = ui.spot(r, &format!("{title}: {sub}"), 17.0, act);
@@ -156,7 +195,15 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
         }
     }
     ui.text(title, rect(a.x, a.cy() - 18.0, a.w, 18.0), 13.0, 600, c.text);
-    ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
+    let sub_rect = rect(a.x, a.cy() + 1.0, a.w, 16.0);
+    if let Some(code) = flag {
+        let (fw, fh) = flags::swatch(12.0);
+        flags::draw(ui, rect(sub_rect.x, sub_rect.cy() - fh / 2.0, fw, fh), code);
+        let text_x = sub_rect.x + fw + 6.0;
+        ui.text(sub, rect(text_x, sub_rect.y, (sub_rect.right() - text_x).max(0.0), sub_rect.h), 11.5, 400, c.dim);
+    } else {
+        ui.text(sub, sub_rect, 11.5, 400, c.dim);
+    }
 }
 
 fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act) {
@@ -228,18 +275,24 @@ fn main(ui: &mut Ui, mut a: Rect) {
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), sub, saver, act, Some(Act::Open(What::Quick(Quick::Power))));
     a.cut_top(8.0);
     let profiles = || Act::Open(What::Quick(Quick::Vpn));
-    let (name, connected, action) = match n.vpn.iter().find(|vpn| vpn.connected).or_else(|| n.vpn.iter().find(|v| v.happ)).or_else(|| n.vpn.first()) {
+    let (name, flag, connected, action) = match n.vpn.iter().find(|vpn| vpn.connected).or_else(|| n.vpn.iter().find(|v| v.happ)).or_else(|| n.vpn.first()) {
         Some(vpn) => {
-            let label = if vpn.happ {
-                n.happ.servers.iter().find(|s| n.happ.selected.as_deref() == Some(s.id.as_str())).map(|s| s.name.as_str()).unwrap_or("Happ")
+            let (label, flag) = if vpn.happ {
+                match n.happ.servers.iter().find(|s| n.happ.selected.as_deref() == Some(s.id.as_str())) {
+                    Some(s) => {
+                        let (code, text) = flags::split(&s.name);
+                        (if text.is_empty() { "Happ".to_string() } else { text }, code)
+                    }
+                    None => ("Happ".to_string(), None),
+                }
             } else {
-                vpn.name.as_str()
+                (vpn.name.clone(), None)
             };
-            (label, vpn.connected, Act::Vpn(vpn.name.clone(), vpn.connected))
+            (label, flag, vpn.connected, Act::Vpn(vpn.name.clone(), vpn.connected))
         }
-        None => (tr("Not available"), false, profiles()),
+        None => (tr("Not available").to_string(), None, false, profiles()),
     };
-    wide(ui, a.cut_top(62.0), g::SHIELD, "VPN", name, connected, action, Some(profiles()));
+    wide_with_flag(ui, a.cut_top(62.0), g::SHIELD, "VPN", &name, flag.as_deref(), connected, action, Some(profiles()));
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
@@ -473,11 +526,20 @@ fn power(ui: &mut Ui, mut a: Rect) {
 }
 
 fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {
+    choice_with_flag(ui, r, label, None, on, act);
+}
+
+fn choice_with_flag(ui: &mut Ui, r: Rect, label: &str, flag: Option<&str>, on: bool, act: Act) {
     let c = ui.c;
     ui.p.fill(r, 12.0, if on { c.accent.alpha(0.22) } else { c.card });
     let mut a = r.inset(14.0, 0.0);
     if on {
         ui.p.icon(g::CHECK, a.cut_right(20.0), 13.0, c.accent);
+    }
+    if let Some(code) = flag {
+        let (fw, fh) = flags::swatch(13.0);
+        flags::draw(ui, rect(a.x, a.cy() - fh / 2.0, fw, fh), code);
+        a.cut_left(fw + 8.0);
     }
     ui.text(label, a, 13.0, if on { 600 } else { 400 }, c.text);
     ui.spot(r, label, 12.0, act).role = Role::Radio(on);
@@ -534,16 +596,32 @@ pub fn body(ui: &mut Ui, q: Quick) {
             if let Some(happ) = st.net.vpn.iter().find(|v| v.happ) {
                 let state = &st.net.happ;
                 let selected = state.selected.as_ref().and_then(|id| state.servers.iter().find(|s| &s.id == id));
-                let name = selected.map(|s| s.name.as_str()).unwrap_or("Happ");
-                let sub = if state.busy {
-                    format!("{name}…")
-                } else if happ.connected {
-                    format!("{} · {name}", tr("Connected"))
-                } else {
-                    name.to_string()
+                let (flag, sub) = match selected {
+                    Some(s) => {
+                        let (code, text) = flags::split(&s.name);
+                        let name = if text.is_empty() { "Happ".to_string() } else { text };
+                        let sub = if state.busy {
+                            format!("{name}\u{2026}")
+                        } else if happ.connected {
+                            format!("{} \u{00B7} {name}", tr("Connected"))
+                        } else {
+                            name
+                        };
+                        (code, sub)
+                    }
+                    None => (
+                        None,
+                        if state.busy {
+                            "Happ\u{2026}".to_string()
+                        } else if happ.connected {
+                            format!("{} \u{00B7} Happ", tr("Connected"))
+                        } else {
+                            "Happ".to_string()
+                        },
+                    ),
                 };
                 let row = a.cut_top(62.0).inset(0.0, 4.0);
-                wide(ui, row, g::SHIELD, "Happ", &sub, happ.connected, Act::Vpn(happ.name.clone(), happ.connected), Some(Act::HappRefresh));
+                wide_with_flag(ui, row, g::SHIELD, "Happ", &sub, flag.as_deref(), happ.connected, Act::Vpn(happ.name.clone(), happ.connected), Some(Act::HappRefresh));
                 a.cut_top(8.0);
                 if let Some(err) = &state.error {
                     ui.text(err, a.cut_top(22.0).inset(4.0, 0.0), 11.5, 400, c.warn);
@@ -551,7 +629,9 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 for s in &state.servers {
                     let r = a.cut_top(46.0).inset(0.0, 2.0);
                     let on = state.selected.as_deref() == Some(s.id.as_str());
-                    choice(ui, r, &s.name, on, Act::HappServer(s.id.clone()));
+                    let (code, text) = flags::split(&s.name);
+                    let display = if text.is_empty() { code.clone().unwrap_or_else(|| s.name.trim().to_string()) } else { text };
+                    choice_with_flag(ui, r, &display, code.as_deref(), on, Act::HappServer(s.id.clone()));
                 }
                 if !state.servers.is_empty() {
                     a.cut_top(8.0);
@@ -583,6 +663,21 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 let r = a.cut_top(44.0).inset(0.0, 2.0);
                 choice(ui, r, &d.name, d.id == st.sound.device, Act::Output(d.id.clone()));
             }
+            draw_anc(ui, &mut a, st);
+            a.cut_top(12.0);
+            ui.text(tr("Spatial audio"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+            let sp = &st.sound.spatial;
+            if sp.supported {
+                if let Some(err) = &sp.error {
+                    ui.text(err, a.cut_top(22.0).inset(4.0, 0.0), 11.5, 400, c.warn);
+                }
+                for kind in &sp.options {
+                    let r = a.cut_top(SPATIAL_ROW_H).inset(0.0, 2.0);
+                    choice(ui, r, tr(kind.label_key()), *kind == sp.current, Act::Spatial(kind.clone()));
+                }
+            } else {
+                ui.text(tr("Not supported by this output"), a.cut_top(32.0).inset(4.0, 0.0), 12.5, 400, c.faint);
+            }
             a.cut_top(12.0);
             ui.text(tr("Apps"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
             a.cut_top(4.0);
@@ -590,6 +685,53 @@ pub fn body(ui: &mut Ui, q: Quick) {
         }
         Quick::Main if st.mixer => sessions(ui, a),
         _ => {}
+    }
+}
+
+fn draw_anc(ui: &mut Ui, a: &mut Rect, st: &State) {
+    let hp = &st.headphones;
+    if !hp.supported {
+        return;
+    }
+    let c = ui.c;
+    a.cut_top(12.0);
+    let r = a.cut_top(ANC_SUMMARY_H).inset(0.0, 2.0);
+    ui.p.fill(r, 14.0, if st.anc_open { c.accent.alpha(0.14) } else { c.card });
+    let mut row = r.inset(14.0, 0.0);
+    let glyph = row.cut_left(18.0);
+    ui.p.icon(g::HEADPHONES, glyph, 15.0, if st.anc_open { c.accent } else { c.dim });
+    row.cut_left(10.0);
+    let chevron = row.cut_right(22.0);
+    ui.p.icon(if st.anc_open { g::UP } else { g::DOWN }, chevron, 10.0, c.dim);
+    let mode = hp.mode.map(|m| tr(m.label_key())).unwrap_or(tr("Connected"));
+    ui.text(tr("Noise cancellation"), rect(row.x, row.y + 6.0, row.w, 17.0), 13.0, 600, c.text);
+    ui.text(mode, rect(row.x, row.y + 23.0, row.w, 15.0), 11.5, 400, if hp.busy { c.faint } else { c.dim });
+    let s = ui.spot(r, &format!("{}: {}", tr("Noise cancellation"), mode), 14.0, Act::AncToggle);
+    s.role = Role::Toggle(st.anc_open);
+    s.detail = mode.into();
+    if !st.anc_open {
+        return;
+    }
+    a.cut_top(8.0);
+    for (n, modes) in AncMode::ALL.chunks(3).enumerate() {
+        if n > 0 {
+            a.cut_top(6.0);
+        }
+        let cols = a.cut_top(ANC_ROW_H).columns(3, 8.0);
+        for (mode, cell) in modes.iter().zip(cols) {
+            let on = hp.mode == Some(*mode);
+            let r = cell.inset(0.0, 2.0);
+            ui.p.fill(r, 11.0, if on { c.accent } else { c.card });
+            let fg = if on { c.on_accent } else if hp.busy { c.faint } else { c.text };
+            let label = tr(mode.label_key());
+            ui.center(label, r.inset(4.0, 0.0), 12.0, if on { 600 } else { 400 }, fg);
+            let s = ui.spot(r, label, 11.0, if hp.busy { Act::None } else { Act::Anc(*mode) });
+            s.role = Role::Radio(on);
+        }
+    }
+    if let Some(err) = hp.error {
+        a.cut_top(6.0);
+        ui.text(tr(err.label_key()), a.cut_top(22.0).inset(4.0, 0.0), 11.5, 400, c.warn);
     }
 }
 

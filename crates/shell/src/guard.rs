@@ -34,6 +34,8 @@ pub fn watch(pid: u32) {
             touchpad::restore();
             notify::restore_banners();
             taskbar::restore();
+            smooth_platform::power::restore_energy_saver();
+            smooth_platform::touchgesture::restore();
             return theme::restore();
         };
         // Holds almost nothing in memory while it waits.
@@ -52,6 +54,8 @@ pub fn watch(pid: u32) {
         theme::restore();
         touchpad::restore();
         happ::restore();
+        smooth_platform::power::restore_energy_saver();
+        smooth_platform::touchgesture::restore();
     }
     let second = Duration::from_secs(1);
     std::thread::sleep(second * 2);

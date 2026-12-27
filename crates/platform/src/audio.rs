@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::Duration;
 use windows::core::*;
-use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
+use windows::Win32::Devices::Properties::{DEVPKEY_DeviceInterface_FriendlyName, DEVPKEY_Device_FriendlyName};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
@@ -16,6 +16,8 @@ use windows::Win32::System::Com::*;
 pub struct Device {
     pub id: String,
     pub name: String,
+    /// Unlocalised model or endpoint description, e.g. `realme Buds Air8`.
+    pub model: String,
     pub headphones: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -34,7 +36,160 @@ pub struct Sound {
     pub device: String,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
+    pub spatial: Spatial,
 }
+
+/// Spatial sound formats Windows can select per output endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SpatialKind {
+    Off,
+    WindowsSonic,
+    DolbyAtmosForHeadphones,
+    DolbyAtmosForSpeakers,
+    DolbyAtmosForHomeTheater,
+    DTSHeadphoneX,
+    DTSXUltra,
+    DTSXForHomeTheater,
+    Other(String),
+}
+impl Default for SpatialKind {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl SpatialKind {
+    pub fn label_key(&self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::WindowsSonic => "Windows Sonic for Headphones",
+            Self::DolbyAtmosForHeadphones => "Dolby Atmos for Headphones",
+            Self::DolbyAtmosForSpeakers => "Dolby Atmos for Speakers",
+            Self::DolbyAtmosForHomeTheater => "Dolby Atmos for Home Theater",
+            Self::DTSHeadphoneX => "DTS Headphone:X",
+            Self::DTSXUltra => "DTS:X Ultra",
+            Self::DTSXForHomeTheater => "DTS:X for Home Theater",
+            Self::Other(_) => "Spatial audio",
+        }
+    }
+    fn from_guid(guid: &str) -> Self {
+        let clean = guid.trim().trim_start_matches('{').trim_end_matches('}');
+        let known = [
+            ("B53D940C-B846-4831-9F76-D102B9B725A0", Self::WindowsSonic),
+            ("1459AC38-3875-49BF-BB59-0FE80F4D395D", Self::DolbyAtmosForHeadphones),
+            ("4C81E564-C8EF-4AD9-9F2C-9EF995533790", Self::DolbyAtmosForSpeakers),
+            ("A289735D-FA3E-4E35-9D7D-B6F896ACB2E7", Self::DolbyAtmosForHomeTheater),
+            ("4444ACB0-8DC0-4C2C-A0D8-2C76DB470F86", Self::DTSHeadphoneX),
+            ("ADAFD3C6-AC4C-404A-836A-9615E9060564", Self::DTSXUltra),
+            ("10201B4A-3322-4967-BF40-2CAA9BAFCA44", Self::DTSXForHomeTheater),
+        ];
+        if clean.is_empty() || clean.bytes().all(|b| b == b'0' || b == b'-') {
+            return Self::Off;
+        }
+        known
+            .into_iter()
+            .find(|(value, _)| clean.eq_ignore_ascii_case(value))
+            .map(|(_, kind)| kind)
+            .unwrap_or_else(|| Self::Other(guid.to_string()))
+    }
+    fn subtype(&self) -> Option<HSTRING> {
+        use windows::Media::Audio::SpatialAudioFormatSubtype as S;
+        match self {
+            Self::Off => None,
+            Self::WindowsSonic => S::WindowsSonic().ok(),
+            Self::DolbyAtmosForHeadphones => S::DolbyAtmosForHeadphones().ok(),
+            Self::DolbyAtmosForSpeakers => S::DolbyAtmosForSpeakers().ok(),
+            Self::DolbyAtmosForHomeTheater => S::DolbyAtmosForHomeTheater().ok(),
+            Self::DTSHeadphoneX => S::DTSHeadphoneX().ok(),
+            Self::DTSXUltra => S::DTSXUltra().ok(),
+            Self::DTSXForHomeTheater => S::DTSXForHomeTheater().ok(),
+            Self::Other(guid) => Some(HSTRING::from(guid)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Spatial {
+    pub supported: bool,
+    pub current: SpatialKind,
+    pub options: Vec<SpatialKind>,
+    pub error: Option<String>,
+}
+
+fn spatial_device_id(id: &str) -> String {
+    format!("\\\\?\\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}")
+}
+
+fn spatial_info(id: &str, headphones: bool) -> Spatial {    use windows::Media::Audio::SpatialAudioDeviceConfiguration as Config;
+    if id.is_empty() {
+        return Spatial::default();
+    }
+    let Ok(config) = Config::GetForDeviceId(&HSTRING::from(spatial_device_id(id))) else { return Spatial::default() };
+    if !config.IsSpatialAudioSupported().unwrap_or(false) {
+        return Spatial::default();
+    }
+    let current = config
+        .DefaultSpatialAudioFormat()
+        .map(|g| SpatialKind::from_guid(&g.to_string()))
+        .unwrap_or(SpatialKind::Off);
+    let candidates: &[SpatialKind] = if headphones {
+        &[SpatialKind::WindowsSonic, SpatialKind::DolbyAtmosForHeadphones, SpatialKind::DTSHeadphoneX]
+    } else {
+        &[
+            SpatialKind::WindowsSonic,
+            SpatialKind::DolbyAtmosForSpeakers,
+            SpatialKind::DolbyAtmosForHomeTheater,
+            SpatialKind::DTSXUltra,
+            SpatialKind::DTSXForHomeTheater,
+        ]
+    };
+    let mut options = vec![SpatialKind::Off];
+    for kind in candidates {
+        let Some(guid) = kind.subtype() else { continue };
+        if config.IsSpatialAudioFormatSupported(&guid).unwrap_or(false) {
+            options.push(kind.clone());
+        }
+    }
+    if current != SpatialKind::Off && !options.contains(&current) {
+        options.push(current.clone());
+    }
+    Spatial { supported: true, current, options, error: None }
+}
+
+fn set_spatial(id: &str, kind: &SpatialKind) -> std::result::Result<(), String> {
+    use windows::Media::Audio::{SetDefaultSpatialAudioFormatStatus as Status, SpatialAudioDeviceConfiguration as Config};
+    if id.is_empty() {
+        return Err("No audio output selected".into());
+    }
+    let config = Config::GetForDeviceId(&HSTRING::from(spatial_device_id(id))).map_err(|e| e.message())?;
+    let subtype = match kind {
+        SpatialKind::Off => HSTRING::from("{00000000-0000-0000-0000-000000000000}"),
+        other => other.subtype().ok_or_else(|| "Spatial audio format is not available".to_string())?,
+    };
+    let result = config
+        .SetDefaultSpatialAudioFormatAsync(&subtype)
+        .map_err(|e| e.message())?
+        .join()
+        .map_err(|e| e.message())?;
+    let status = result.Status().map_err(|e| e.message())?;
+    if status == Status::Succeeded {
+        Ok(())
+    } else {
+        let message = if status == Status::AccessDenied {
+            "Access denied"
+        } else if status == Status::LicenseExpired {
+            "Spatial audio license expired"
+        } else if status == Status::LicenseNotValidForAudioEndpoint {
+            "Spatial audio license is not valid for this output"
+        } else if status == Status::NotSupportedOnAudioEndpoint {
+            "Not supported by this output"
+        } else {
+            "Windows could not change spatial audio"
+        };
+        Err(message.into())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Refresh,
@@ -45,6 +200,8 @@ pub enum Cmd {
     Device(String),
     Session(String, f32),
     SessionMute(String, bool),
+    /// Change the spatial sound format of the selected output.
+    Spatial(SpatialKind),
     /// Keep the per-app list fresh; only while someone is looking at it.
     Watch(bool),
 }
@@ -136,8 +293,19 @@ fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
             let d = c.Item(i)?;
             let p = d.OpenPropertyStore(STGM_READ)?;
             let key = PROPERTYKEY { fmtid: DEVPKEY_Device_FriendlyName.fmtid, pid: DEVPKEY_Device_FriendlyName.pid };
+            let model_key = PROPERTYKEY { fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 6 };
+            let iface_key = PROPERTYKEY { fmtid: DEVPKEY_DeviceInterface_FriendlyName.fmtid, pid: DEVPKEY_DeviceInterface_FriendlyName.pid };
+            let read = |k: &PROPERTYKEY| p.GetValue(k).map(|v| v.to_string()).ok().filter(|s| !s.is_empty());
+            let mut name = read(&key).unwrap_or_default();
+            let mut model = read(&model_key).or_else(|| read(&iface_key)).unwrap_or_default();
+            if model.is_empty() {
+                model = name.clone();
+            }
+            if name.is_empty() {
+                name = model.clone();
+            }
             let form = p.GetValue(&PKEY_AudioEndpoint_FormFactor).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(1);
-            out.push(Device { id: take(d.GetId()?), name: p.GetValue(&key)?.to_string(), headphones: matches!(form as i32, 3 | 5) });
+            out.push(Device { id: take(d.GetId()?), name, model, headphones: matches!(form as i32, 3 | 5) });
         }
         Ok(out)
     }
@@ -236,6 +404,9 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
         let mut last = Sound::default();
         let mut watch = false;
+        let mut spatial = Spatial::default();
+        let mut spatial_id = String::new();
+        let mut spatial_refresh = true;
         let mut next = Cmd::Refresh;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
@@ -283,6 +454,8 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     _ => {}
                 }
             }
+            let devices_now = devices(&e).unwrap_or_default();
+            let headphones = devices_now.iter().find(|d| d.id == id).is_some_and(|d| d.headphones);
             match &next {
                 Cmd::Device(id) => {
                     if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
@@ -292,10 +465,36 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         }
                     }
                 }
-                Cmd::Watch(w) => watch = *w,
+                Cmd::Watch(w) => {
+                    if *w && !watch {
+                        spatial_refresh = true;
+                    }
+                    watch = *w;
+                }
+                Cmd::Spatial(kind) => {
+                    // Wait for the complete current state first, so a failed change still shows
+                    // the output's format list and current selection.
+                    if !spatial.supported || spatial_id != id {
+                        spatial = spatial_info(&id, headphones);
+                        spatial_id = id.clone();
+                    }
+                    match set_spatial(&id, kind) {
+                        Ok(()) => {
+                            spatial = spatial_info(&id, headphones);
+                            spatial_id = id.clone();
+                        }
+                        Err(e) => spatial.error = Some(e),
+                    }
+                    spatial_refresh = false;
+                }
                 _ => {}
             }
-            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
+            if watch && (spatial_refresh || spatial_id != id) {
+                spatial = spatial_info(&id, headphones);
+                spatial_id = id.clone();
+            }
+            spatial_refresh = false;
+            let mut now = Sound { device: id, devices: devices_now, spatial: spatial.clone(), ..Default::default() };
             if let Some((d, v, _)) = &open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
@@ -541,6 +740,40 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spatial_formats_are_recognised_by_windows_guid() {
+        assert_eq!(SpatialKind::from_guid("{00000000-0000-0000-0000-000000000000}"), SpatialKind::Off);
+        assert_eq!(SpatialKind::from_guid("{b53d940c-b846-4831-9f76-d102b9b725a0}"), SpatialKind::WindowsSonic);
+        assert_eq!(SpatialKind::from_guid("{1459AC38-3875-49BF-BB59-0FE80F4D395D}"), SpatialKind::DolbyAtmosForHeadphones);
+        assert_eq!(SpatialKind::from_guid("{4C81E564-C8EF-4AD9-9F2C-9EF995533790}"), SpatialKind::DolbyAtmosForSpeakers);
+        assert_eq!(SpatialKind::from_guid("{4444ACB0-8DC0-4C2C-A0D8-2C76DB470F86}"), SpatialKind::DTSHeadphoneX);
+        assert_eq!(SpatialKind::from_guid("{ADAFD3C6-AC4C-404A-836A-9615E9060564}"), SpatialKind::DTSXUltra);
+        let other = SpatialKind::from_guid("{12345678-1234-1234-1234-1234567890AB}");
+        assert!(matches!(other, SpatialKind::Other(_)));
+        assert_eq!(SpatialKind::default(), SpatialKind::Off);
+        assert_eq!(SpatialKind::WindowsSonic.label_key(), "Windows Sonic for Headphones");
+    }
+    #[test]
+    fn spatial_device_path_uses_the_swd_interface_form() {
+        let id = "{0.0.0.00000000}.{1891216f-edb8-4059-9046-00465e7e5187}";
+        assert_eq!(
+            spatial_device_id(id),
+            r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{1891216f-edb8-4059-9046-00465e7e5187}#{e6327cad-dcec-4949-ae8a-991e976a79d2}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_audio_devices() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let e = enumerator().unwrap();
+        for d in devices(&e).unwrap() {
+            println!("{} | {} | headphones={}", d.name, d.model, d.headphones);
+        }
+    }
+
     #[test]
     fn a_tone_lights_up_its_band() {
         for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {

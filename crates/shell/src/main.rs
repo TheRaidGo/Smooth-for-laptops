@@ -3,6 +3,7 @@ mod acts;
 mod app;
 mod clips;
 mod drop;
+mod flags;
 mod guard;
 mod icons;
 mod input;
@@ -72,6 +73,8 @@ fn main() {
             taskbar::restore();
             theme::restore();
             touchpad::restore();
+            smooth_platform::power::restore_energy_saver();
+            smooth_platform::touchgesture::restore();
         }
         "--quit" => {
             // Come back only when it is gone, so that whatever follows can start a new one.
@@ -109,6 +112,8 @@ fn run(trial: bool) {
         notify::restore_banners();
         taskbar::give_back(PATIENCE);
         theme::give_back(PATIENCE);
+        smooth_platform::power::restore_energy_saver();
+        smooth_platform::touchgesture::restore();
         guard::start();
     }
     let before = std::panic::take_hook();
@@ -122,6 +127,7 @@ fn run(trial: bool) {
         Ok(Err(e)) => {
             notify::restore_banners();
             touchpad::give_back();
+            smooth_platform::touchgesture::restore();
             taskbar::give_back(PATIENCE);
             theme::give_back(PATIENCE);
             install::failed(&e);
@@ -130,6 +136,7 @@ fn run(trial: bool) {
         Err(_) => {
             notify::restore_banners();
             touchpad::give_back();
+            smooth_platform::touchgesture::restore();
             taskbar::give_back(PATIENCE);
             theme::give_back(PATIENCE);
             std::process::exit(guard::PANIC as i32);
