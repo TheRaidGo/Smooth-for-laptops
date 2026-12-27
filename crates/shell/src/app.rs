@@ -92,7 +92,6 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
-    Power,
 }
 
 struct TrayMenu {
@@ -576,6 +575,7 @@ impl App {
     fn tick(&mut self, t: Tick) {
         match t {
             Tick::Power => {
+                self.power();
                 if matches!(self.panel(), Some(What::Quick(Quick::Power | Quick::Main))) {
                     self.refresh_power_choices();
                 }
@@ -770,9 +770,6 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
-            Tick::Power => {
-                self.power();
-            }
         }
     }
 
