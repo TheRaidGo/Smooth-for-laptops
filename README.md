@@ -148,6 +148,9 @@ Release build, Ryzen 7 9800X3D, Radeon RX 7900 XTX, Windows 11 build 26300, Dece
 The interface sleeps between events, and the compositor moves things at the refresh rate of each screen without it. Processor
 time at rest comes from reading the load for the islands every two seconds, and from the sound wave while music plays.
 
+On a slow computer, or to make a battery last, turn on *Settings → Appearance → Save power*. The glass then shows the wallpaper instead of a live
+blur, the sound wave rests, and the load is read every five seconds. *Like Windows*, the default, does this while the energy saver of Windows is on.
+
 ## Privacy
 
 There is no telemetry and no account. One thing is on from the start, and can be switched off under *Settings → About*: a few times a

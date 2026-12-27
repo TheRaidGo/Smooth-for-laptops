@@ -33,6 +33,12 @@ pub fn battery() -> Option<Battery> {
     })
 }
 
+/// Whether Windows saves energy at the moment. Computers without a battery can do that too.
+pub fn saver() -> bool {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.SystemStatusFlag == 1
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Efficiency,

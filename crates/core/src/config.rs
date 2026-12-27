@@ -53,6 +53,10 @@ choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
+choice!(
+    /// When Smooth does with less: while Windows saves energy, all the time, or never.
+    Saving { Auto, Always, Never }
+);
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
 choice!(Size { Normal, Small, Large, Larger });
@@ -66,6 +70,13 @@ impl Size {
             Size::Large => 1.14,
             Size::Larger => 1.3,
         }
+    }
+}
+
+impl Saving {
+    /// `windows`: Windows saves energy at the moment.
+    pub fn on(self, windows: bool) -> bool {
+        self == Saving::Always || self == Saving::Auto && windows
     }
 }
 
@@ -178,6 +189,7 @@ pub struct Look {
     pub speed: MotionSpeed,
     pub marquee: bool,
     pub album_colour: bool,
+    pub saving: Saving,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -332,6 +344,7 @@ impl Default for Look {
             speed: MotionSpeed::Normal,
             marquee: true,
             album_colour: true,
+            saving: Saving::Auto,
         }
     }
 }
@@ -488,6 +501,14 @@ mod tests {
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert!(saved.bar.middle_click_closes);
         assert!(!saved.bar.magnify);
+    }
+
+    #[test]
+    fn saving_follows_windows_unless_told_otherwise() {
+        let on = |s: &str| [false, true].map(|windows| Config::parse(s).look.saving.on(windows));
+        assert_eq!(on(""), [false, true]);
+        assert_eq!(on("[look]\nsaving = \"always\""), [true, true]);
+        assert_eq!(on("[look]\nsaving = \"never\""), [false, false]);
     }
 
     #[test]

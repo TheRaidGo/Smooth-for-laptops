@@ -378,6 +378,8 @@ pub struct State {
     pub mixer: bool,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
+    /// Windows saves energy.
+    pub saver: bool,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
@@ -468,6 +470,7 @@ impl State {
             mixer: false,
             net: Default::default(),
             battery: None,
+            saver: false,
             screens: vec![],
             mode: None,
             plans: vec![],
@@ -515,6 +518,10 @@ impl State {
             claude_ready: false,
             autostart: false,
         }
+    }
+    /// Do with less: no live blur, no sound wave, and a look at the load less often.
+    pub fn saving(&self) -> bool {
+        self.cfg.look.saving.on(self.saver)
     }
     pub fn today(&self) -> Date {
         Date::of(self.now)
