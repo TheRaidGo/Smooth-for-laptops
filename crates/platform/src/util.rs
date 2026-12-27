@@ -108,6 +108,63 @@ pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<(
     let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
     unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2).ok() }
 }
+/// Writes a `REG_SZ` value as the first entry in a key, preserving the order and types of all other entries.
+/// Explorer launches `CurrentVersion\Run` entries in value order, so being first avoids waiting behind other apps.
+pub fn reg_set_first_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<()> {
+    let mut others: Vec<(String, u32, Vec<u8>)> = vec![];
+    let mut first_is_ours = false;
+    let mut had_key = false;
+    unsafe {
+        let mut k = HKEY::default();
+        if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ | KEY_SET_VALUE, &mut k).is_ok() {
+            had_key = true;
+            let mut idx = 0u32;
+            loop {
+                let mut nb = [0u16; 16384];
+                let mut nlen = nb.len() as u32;
+                let mut kind = 0u32;
+                let mut dlen = 0u32;
+                let r = RegEnumValueW(k, idx, Some(PWSTR(nb.as_mut_ptr())), &mut nlen, None, Some(&mut kind), None, Some(&mut dlen));
+                if r.is_err() {
+                    break;
+                }
+                let entry_name = String::from_utf16_lossy(&nb[..nlen as usize]);
+                if idx == 0 && entry_name.eq_ignore_ascii_case(name) {
+                    first_is_ours = true;
+                    break;
+                }
+                if !entry_name.eq_ignore_ascii_case(name) {
+                    let mut data = vec![0u8; dlen as usize];
+                    let mut nlen2 = nb.len() as u32;
+                    let mut dlen2 = dlen;
+                    if RegEnumValueW(k, idx, Some(PWSTR(nb.as_mut_ptr())), &mut nlen2, None, Some(&mut kind), Some(data.as_mut_ptr()), Some(&mut dlen2)).is_ok() {
+                        data.truncate(dlen2 as usize);
+                        others.push((entry_name, kind, data));
+                    }
+                }
+                idx += 1;
+            }
+            if !first_is_ours {
+                let _ = RegDeleteValueW(k, &HSTRING::from(name));
+                for (entry_name, _, _) in &others {
+                    let _ = RegDeleteValueW(k, &HSTRING::from(entry_name.as_str()));
+                }
+                let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
+                let res = RegSetValueExW(k, &HSTRING::from(name), None, REG_SZ, Some(std::slice::from_raw_parts(v.as_ptr().cast(), v.len() * 2))).ok();
+                for (entry_name, kind, data) in &others {
+                    let _ = RegSetValueExW(k, &HSTRING::from(entry_name.as_str()), None, REG_VALUE_TYPE(kind.to_owned()), Some(data));
+                }
+                let _ = RegCloseKey(k);
+                return res;
+            }
+            let _ = RegCloseKey(k);
+        }
+    }
+    if !had_key || first_is_ours {
+        return reg_set_text(root, path, name, value);
+    }
+    reg_set_text(root, path, name, value)
+}
 pub fn reg_set_u32(root: HKEY, path: &str, name: &str, value: u32) -> Result<()> {
     unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_DWORD.0, Some(&value as *const _ as _), 4).ok() }
 }
@@ -388,6 +445,42 @@ pub fn give_back() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn reg_set_first_text_moves_entry_to_front_and_preserves_order() {
+        let key = r"Software\Smooth_UnitTest_RunOrder";
+        reg_delete_tree(HKEY_CURRENT_USER, key);
+        reg_set_text(HKEY_CURRENT_USER, key, "OneDrive", "a").unwrap();
+        reg_set_text(HKEY_CURRENT_USER, key, "Spotify", "b").unwrap();
+        reg_set_u32(HKEY_CURRENT_USER, key, "NumVal", 42).unwrap();
+        reg_set_text(HKEY_CURRENT_USER, key, "Smooth", "old").unwrap();
+
+        reg_set_first_text(HKEY_CURRENT_USER, key, "Smooth", "new").unwrap();
+
+        let mut names = vec![];
+        unsafe {
+            let mut k = HKEY::default();
+            RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(key), None, KEY_READ, &mut k).ok().unwrap();
+            let mut idx = 0u32;
+            loop {
+                let mut nb = [0u16; 256];
+                let mut nlen = nb.len() as u32;
+                if RegEnumValueW(k, idx, Some(PWSTR(nb.as_mut_ptr())), &mut nlen, None, None, None, None).is_err() {
+                    break;
+                }
+                names.push(String::from_utf16_lossy(&nb[..nlen as usize]));
+                idx += 1;
+            }
+            let _ = RegCloseKey(k);
+        }
+        assert_eq!(names, ["Smooth", "OneDrive", "Spotify", "NumVal"]);
+        assert_eq!(reg_text(HKEY_CURRENT_USER, key, "Smooth").as_deref(), Some("new"));
+        assert_eq!(reg_text(HKEY_CURRENT_USER, key, "OneDrive").as_deref(), Some("a"));
+        assert_eq!(reg_text(HKEY_CURRENT_USER, key, "Spotify").as_deref(), Some("b"));
+        assert_eq!(reg_u32(HKEY_CURRENT_USER, key, "NumVal"), Some(42));
+        reg_delete_tree(HKEY_CURRENT_USER, key);
+    }
     #[test]
     fn knows_the_language_of_windows() {
         let name = super::ui_language();

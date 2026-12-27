@@ -42,7 +42,7 @@ pub fn set_autostart(on: bool) -> Done {
     if on {
         let _ = util::reg_set_u32(HKEY_CURRENT_USER, SERIALIZE, "StartupDelayInMSec", 0);
         let _ = util::reg_set_u32(HKEY_CURRENT_USER, SERIALIZE, "WaitForIdleState", 0);
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+        util::reg_set_first_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
     } else {
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
         Ok(())
