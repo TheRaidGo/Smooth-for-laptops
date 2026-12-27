@@ -92,6 +92,8 @@ pub fn should_theme_window(class: &str, style: u32, ex_style: u32, has_owner: bo
 pub struct Backup {
     /// `None`: untouched; `Some(None)`: value was absent; `Some(Some(v))`: original DWORD value.
     pub apps_light: Option<Option<u32>>,
+    /// The same for `SystemUsesLightTheme` (Start, taskbar and shell surfaces).
+    pub system_light: Option<Option<u32>>,
     /// Smooth applied DWM attributes to other windows.
     pub windows: bool,
     /// Original `DWMWA_USE_IMMERSIVE_DARK_MODE` flag per touched top-level HWND.
@@ -100,13 +102,18 @@ pub struct Backup {
 
 impl Backup {
     pub fn is_empty(&self) -> bool {
-        self.apps_light.is_none() && !self.windows && self.dark.is_empty()
+        self.apps_light.is_none() && self.system_light.is_none() && !self.windows && self.dark.is_empty()
     }
     pub fn format(&self) -> String {
         let mut out = String::new();
         match self.apps_light {
             Some(Some(v)) => out.push_str(&format!("apps_light={v}\n")),
             Some(None) => out.push_str("apps_light=absent\n"),
+            None => {}
+        }
+        match self.system_light {
+            Some(Some(v)) => out.push_str(&format!("system_light={v}\n")),
+            Some(None) => out.push_str("system_light=absent\n"),
             None => {}
         }
         if self.windows {
@@ -126,6 +133,12 @@ impl Backup {
                 ("apps_light", n) => {
                     if let Ok(x) = n.parse::<u32>() {
                         b.apps_light = Some(Some(x.min(1)));
+                    }
+                }
+                ("system_light", "absent") => b.system_light = Some(None),
+                ("system_light", n) => {
+                    if let Ok(x) = n.parse::<u32>() {
+                        b.system_light = Some(Some(x.min(1)));
                     }
                 }
                 ("windows", "1") => b.windows = true,
@@ -195,19 +208,19 @@ mod tests {
     #[test]
     fn backup_round_trip_and_garbage() {
         for b in [
-            Backup { apps_light: Some(Some(0)), windows: true, dark: BTreeMap::from([(123, false), (456, true)]) },
-            Backup { apps_light: Some(Some(1)), windows: false, dark: BTreeMap::new() },
-            Backup { apps_light: Some(None), windows: true, dark: BTreeMap::from([(789, false)]) },
-            Backup { apps_light: None, windows: true, dark: BTreeMap::new() },
-            Backup { apps_light: None, windows: false, dark: BTreeMap::from([(42, true)]) },
+            Backup { apps_light: Some(Some(0)), system_light: Some(Some(0)), windows: true, dark: BTreeMap::from([(123, false), (456, true)]) },
+            Backup { apps_light: Some(Some(1)), system_light: Some(Some(1)), windows: false, dark: BTreeMap::new() },
+            Backup { apps_light: Some(None), system_light: Some(None), windows: true, dark: BTreeMap::from([(789, false)]) },
+            Backup { apps_light: None, system_light: Some(Some(0)), windows: true, dark: BTreeMap::new() },
+            Backup { apps_light: None, system_light: None, windows: false, dark: BTreeMap::from([(42, true)]) },
         ] {
             assert!(!b.is_empty());
             assert_eq!(Backup::parse(&b.format()), b);
         }
         assert!(Backup::default().is_empty());
         assert_eq!(
-            Backup::parse("apps_light=9\nwindows=1\ndark=100:0\ndark=0:1\ndark=200:2\ndark=bad\r\njunk\n"),
-            Backup { apps_light: Some(Some(1)), windows: true, dark: BTreeMap::from([(100, false)]) }
+            Backup::parse("apps_light=9\nsystem_light=0\nwindows=1\ndark=100:0\ndark=0:1\ndark=200:2\ndark=bad\r\njunk\n"),
+            Backup { apps_light: Some(Some(1)), system_light: Some(Some(0)), windows: true, dark: BTreeMap::from([(100, false)]) }
         );
         assert_eq!(Backup::parse("apps_light=nope\nwindows=0\n"), Backup::default());
         assert_eq!(Backup::parse(""), Backup::default());

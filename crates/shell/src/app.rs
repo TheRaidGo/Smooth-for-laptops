@@ -367,6 +367,7 @@ impl App {
         }
         a.look();
         a.windows();
+        a.refresh_kbd();
         a.build()?;
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
@@ -590,7 +591,7 @@ impl App {
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.level.map(|l| l.1), self.st.kbd_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [self.st.level.map(|l| l.1), self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -666,9 +667,6 @@ impl App {
                     if self.soft && self.panel() == Some(&What::Code) {
                         self.close(false);
                     }
-                }
-                if self.st.kbd_until.is_some_and(|t| t <= now) {
-                    self.st.kbd_until = None;
                 }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
@@ -1166,12 +1164,8 @@ impl App {
             Msg::Stats(s, top) => {
                 let kbd = smooth_platform::keys::keyboard_lang();
                 if st.kbd_lang != kbd {
-                    let changed = st.kbd_lang.is_some() && kbd.is_some();
                     st.kbd_lang = kbd;
-                    if changed && st.cfg.alerts.kbd_pill {
-                        st.kbd_until = Some(Instant::now() + Duration::from_millis(1200));
-                        self.dirty |= topic::PILL;
-                    }
+                    self.dirty |= topic::CLOCK;
                 }
                 st.cpu.push_back(s.cpu);
                 st.traffic.push_back((s.down as f32, s.up as f32));
@@ -1783,8 +1777,7 @@ impl App {
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now);
-        let kbd = st.kbd_until.is_some_and(|t| t > now);
-        st.level.is_some_and(|l| l.1 > now) || !full && (shot || kbd || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
+        st.level.is_some_and(|l| l.1 > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -2175,22 +2168,15 @@ impl App {
     fn refresh_kbd(&mut self) {
         let now = smooth_platform::keys::keyboard_lang();
         if self.st.kbd_lang != now {
-            let changed = self.st.kbd_lang.is_some() && now.is_some();
             self.st.kbd_lang = now;
-            if changed && self.st.cfg.alerts.kbd_pill {
-                if self.st.kbd_layouts.is_empty() {
-                    self.st.kbd_layouts = smooth_platform::keys::keyboard_layouts();
-                }
-                let cur = smooth_platform::keys::active_hkl();
-                if let Some(i) = self.st.kbd_layouts.iter().position(|l| l.hkl == cur) {
-                    self.st.kbd_selected = i;
-                }
-                self.st.kbd_until = Some(Instant::now() + Duration::from_millis(1600));
-                self.dirty |= topic::PILL;
-                for s in &self.screens {
-                    s.land(Island::Pill, self.motion);
-                }
+            if self.st.kbd_layouts.is_empty() {
+                self.st.kbd_layouts = smooth_platform::keys::keyboard_layouts();
             }
+            let cur = smooth_platform::keys::active_hkl();
+            if let Some(i) = self.st.kbd_layouts.iter().position(|l| l.hkl == cur) {
+                self.st.kbd_selected = i;
+            }
+            self.dirty |= topic::CLOCK;
         }
     }
     fn tray_foreground(&mut self, settled: bool) {

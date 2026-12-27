@@ -1224,30 +1224,21 @@ impl App {
                 self.open_menu(What::Menu(Menu::WinX), mon, x, y);
             }
             Key::LangSwitch => {
-                let now = Instant::now();
-                let open = self.st.kbd_until.is_some_and(|t| t > now);
                 if self.st.kbd_layouts.len() < 2 {
                     self.st.kbd_layouts = keys::keyboard_layouts();
                 }
                 let n = self.st.kbd_layouts.len();
                 if n > 1 {
-                    let next_i = if open {
-                        (self.st.kbd_selected + 1) % n
-                    } else {
-                        let cur = keys::active_hkl();
-                        self.st.kbd_layouts.iter().position(|l| l.hkl == cur).map_or(0, |i| (i + 1) % n)
-                    };
+                    let cur = keys::active_hkl();
+                    let next_i = self.st.kbd_layouts.iter().position(|l| l.hkl == cur).map_or(0, |i| (i + 1) % n);
                     self.st.kbd_selected = next_i;
-                    let chosen = &self.st.kbd_layouts[next_i];
-                    keys::set_keyboard_layout(chosen.hkl);
-                    self.st.kbd_lang = Some(chosen.code.clone());
-                    self.st.kbd_until = Some(now + Duration::from_millis(1600));
-                    self.dirty |= topic::PILL;
-                    if !open {
-                        for s in &self.screens {
-                            s.land(Island::Pill, self.motion);
-                        }
-                    }
+                    let (hkl, code) = {
+                        let chosen = &self.st.kbd_layouts[next_i];
+                        (chosen.hkl, chosen.code.clone())
+                    };
+                    keys::set_keyboard_layout(hkl);
+                    self.st.kbd_lang = Some(code);
+                    self.dirty |= topic::CLOCK;
                 } else {
                     keys::next_keyboard_lang();
                     self.after(Tick::Windows, 60);

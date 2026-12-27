@@ -348,7 +348,6 @@ pub enum Pill {
     Toast,
     Shot,
     Code,
-    Keyboard,
     Timer,
     Media,
     /// When it starts, and its title.
@@ -419,7 +418,6 @@ pub struct State {
     pub kbd_lang: Option<String>,
     pub kbd_layouts: Vec<os::keys::KbdLayout>,
     pub kbd_selected: usize,
-    pub kbd_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
 
     pub weather: Option<Weather>,
@@ -513,7 +511,6 @@ impl State {
             kbd_lang: None,
             kbd_layouts: vec![],
             kbd_selected: 0,
-            kbd_until: None,
             tray: vec![],
             weather: None,
             towns: vec![],
@@ -641,8 +638,6 @@ impl State {
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if let Some((what, _)) = self.level.filter(|l| l.1 > now) {
             Pill::Level(what)
-        } else if self.kbd_until.is_some_and(|t| t > now) && self.kbd_lang.is_some() {
-            Pill::Keyboard
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
             Pill::Shot

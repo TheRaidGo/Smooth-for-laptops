@@ -576,6 +576,15 @@ mod tests {
     }
 
     #[test]
+    fn old_configs_enable_windows_theme_sync_once() {
+        let mut c = Config::parse("[look]\ntheme = \"dark\"\nsync_windows_theme = false");
+        assert!(c.look.sync_windows_theme);
+        c.look.sync_windows_theme = false;
+        let saved = toml::to_string_pretty(&c).unwrap();
+        assert!(!Config::parse(&saved).look.sync_windows_theme);
+    }
+
+    #[test]
     fn tray_pins_keep_their_order_and_their_place_on_the_bar() {
         let mut c = Config::parse("[bar]\norder = [\"status\", \"pill\", \"apps\"]");
         assert!(c.bar.tray_pins.is_empty() && !c.bar.order.contains(&Island::Tray));

@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const APPS_LIGHT: &str = "AppsUseLightTheme";
+const SYSTEM_LIGHT: &str = "SystemUsesLightTheme";
 const WIN_VER: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 const BROADCAST_TIMEOUT_MS: u32 = 500;
 const PRUNE_AT: usize = 256;
@@ -176,18 +177,21 @@ fn reset_window(h: HWND, orig_dark: Option<bool>) {
     }
 }
 
-fn write_apps_light(value: Option<u32>) -> (bool, bool) {
-    let cur = util::reg_u32(HKEY_CURRENT_USER, PERSONALIZE, APPS_LIGHT);
+fn write_personalize(name: &str, value: Option<u32>) -> (bool, bool) {
+    let cur = util::reg_u32(HKEY_CURRENT_USER, PERSONALIZE, name);
     if cur == value {
         return (true, false);
     }
     match value {
-        Some(v) => (util::reg_set_u32(HKEY_CURRENT_USER, PERSONALIZE, APPS_LIGHT, v).is_ok(), true),
+        Some(v) => (util::reg_set_u32(HKEY_CURRENT_USER, PERSONALIZE, name, v).is_ok(), true),
         None => {
-            util::reg_delete(HKEY_CURRENT_USER, PERSONALIZE, APPS_LIGHT);
+            util::reg_delete(HKEY_CURRENT_USER, PERSONALIZE, name);
             (true, true)
         }
     }
+}
+fn write_apps_light(value: Option<u32>) -> (bool, bool) {
+    write_personalize(APPS_LIGHT, value)
 }
 
 fn broadcast_color_set() {
@@ -263,18 +267,24 @@ impl Worker {
         if apps_light != self.last_apps_light {
             match apps_light {
                 Some(want) => {
-                    if self.backup.apps_light.is_none() {
+                    if self.backup.apps_light.is_none() || self.backup.system_light.is_none() {
                         let mut next = self.backup.clone();
-                        next.apps_light = Some(util::reg_u32(HKEY_CURRENT_USER, PERSONALIZE, APPS_LIGHT));
+                        if next.apps_light.is_none() {
+                            next.apps_light = Some(util::reg_u32(HKEY_CURRENT_USER, PERSONALIZE, APPS_LIGHT));
+                        }
+                        if next.system_light.is_none() {
+                            next.system_light = Some(util::reg_u32(HKEY_CURRENT_USER, PERSONALIZE, SYSTEM_LIGHT));
+                        }
                         if !save_backup(&next) {
                             return;
                         }
                         self.backup = next;
                     }
-                    let (ok, changed) = write_apps_light(Some(u32::from(want)));
-                    if ok {
+                    let (ok_apps, changed_apps) = write_apps_light(Some(u32::from(want)));
+                    let (ok_system, changed_system) = write_personalize(SYSTEM_LIGHT, Some(u32::from(want)));
+                    if ok_apps && ok_system {
                         self.last_apps_light = Some(want);
-                        if changed {
+                        if changed_apps || changed_system {
                             broadcast_color_set();
                             broadcasted = true;
                         }
@@ -340,14 +350,23 @@ impl Worker {
         }
     }
     fn restore_apps_light(&mut self) {
+        let mut changed = false;
         if let Some(orig) = self.backup.apps_light {
-            let (ok, changed) = write_apps_light(orig);
+            let (ok, c) = write_apps_light(orig);
             if ok {
                 self.backup.apps_light = None;
-                if changed {
-                    broadcast_color_set();
-                }
+                changed |= c;
             }
+        }
+        if let Some(orig) = self.backup.system_light {
+            let (ok, c) = write_personalize(SYSTEM_LIGHT, orig);
+            if ok {
+                self.backup.system_light = None;
+                changed |= c;
+            }
+        }
+        if changed {
+            broadcast_color_set();
         }
     }
     fn reset_windows(&mut self) {
@@ -455,14 +474,23 @@ pub fn restore() {
     }
     ACTIVE.store(false, Relaxed);
     let mut b = load_backup();
+    let mut changed = false;
     if let Some(orig) = b.apps_light {
-        let (ok, changed) = write_apps_light(orig);
+        let (ok, c) = write_apps_light(orig);
         if ok {
             b.apps_light = None;
-            if changed {
-                broadcast_color_set();
-            }
+            changed |= c;
         }
+    }
+    if let Some(orig) = b.system_light {
+        let (ok, c) = write_personalize(SYSTEM_LIGHT, orig);
+        if ok {
+            b.system_light = None;
+            changed |= c;
+        }
+    }
+    if changed {
+        broadcast_color_set();
     }
     if b.windows || !b.dark.is_empty() {
         let mut seen = HashSet::new();
