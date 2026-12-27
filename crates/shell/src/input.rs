@@ -8,6 +8,7 @@ use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev, Touch};
+use smooth_core::bubble::Level;
 use smooth_core::config::{Bar, Island};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::finger::{self, Finger, Lift, Step, Under};
@@ -778,10 +779,10 @@ impl App {
         if steps > 0 {
             self.st.sound.muted = false;
         }
-        self.volume_shown();
+        self.level_shown(Level::Volume);
     }
-    pub fn volume_shown(&mut self) {
-        self.st.volume_until = Some(Instant::now() + Duration::from_millis(1500));
+    pub fn level_shown(&mut self, what: Level) {
+        self.st.level = Some((what, Instant::now() + Duration::from_millis(1500)));
         self.dirty |= topic::SOUND | topic::PILL;
     }
 
@@ -1220,7 +1221,7 @@ impl App {
             Key::Mute => {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 self.st.sound.muted ^= true;
-                self.volume_shown();
+                self.level_shown(Level::Volume);
             }
             Key::Switch(back) => {
                 if self.st.switch.is_empty() {
