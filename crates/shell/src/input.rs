@@ -775,7 +775,7 @@ impl App {
         let Some((slot, _)) = on else { return };
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
             let what = s.what.clone();
-            s.page.scroll(cx, &what, by)
+            s.page.scroll_by(cx, &what, by)
         });
     }
 

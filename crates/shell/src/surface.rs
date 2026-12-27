@@ -799,6 +799,14 @@ impl Page {
         b.go(cx, w, before + by, spring)?;
         Ok(b.scroll != before)
     }
+    /// Scroll by logical pixels, as a finger drag does.
+    pub fn scroll_by(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
+        let Some(b) = self.body.as_mut().filter(|b| b.limit() > 0.0) else { return Ok(false) };
+        let before = b.scroll;
+        let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
+        b.go(cx, w, before + by, spring)?;
+        Ok(b.scroll != before)
+    }
 
     fn leave(&self, time: Duration, slide: Option<Spring>, drift: (f32, f32)) -> Result<()> {
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
