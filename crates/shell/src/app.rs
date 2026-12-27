@@ -1717,7 +1717,7 @@ impl App {
                         self.forget_password();
                         self.after(Tick::Rescan, 0);
                     }
-                    Quick::Main => {
+                    Quick::Main | Quick::Vpn => {
                         let _ = self.to.net.send(net::Cmd::Refresh);
                     }
                     _ => {}

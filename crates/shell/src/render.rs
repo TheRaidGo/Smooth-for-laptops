@@ -202,6 +202,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Quick(Quick::Main)
         }
         "sound" => What::Quick(Quick::Sound),
+        "vpn" => What::Quick(Quick::Vpn),
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "menu" => What::Menu(Menu::App("Notes".into())),
@@ -594,6 +595,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
     let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
     st.net = os::net::Net {
+        vpn: vec![os::net::Vpn { name: "Office".into(), connected: true }, os::net::Vpn { name: "Home".into(), connected: false }],
         online: true,
         name: "Lighthouse".into(),
         wireless: true,

@@ -30,6 +30,7 @@ pub struct Bluetooth {
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Net {
+    pub vpn: Vec<Vpn>,
     pub online: bool,
     /// Name of the connection; the network's name on Wi-Fi.
     pub name: String,
@@ -50,6 +51,8 @@ pub struct Net {
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Refresh,
+    ToggleVpn(String, bool),
+    VpnStatus(Vec<Vpn>),
     /// Look around for Wi-Fi networks.
     Scan,
     Scanned(Instant),
@@ -329,6 +332,87 @@ fn paired() -> Vec<Bluetooth> {
     out
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vpn {
+    pub name: String,
+    pub connected: bool,
+}
+
+pub fn edit_vpn(name: &str) -> Result<()> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{IShellDispatch, Shell};
+
+    unsafe {
+        let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
+        // CSIDL_CONNECTIONS is the Network Connections folder.
+        let items = shell.NameSpace(&49i32.into())?.Items()?;
+        for index in 0..items.Count()? {
+            let item = items.Item(&index.into())?;
+            if item.Name()?.to_string() == name {
+                return item.InvokeVerb(&BSTR::from("properties").into());
+            }
+        }
+    }
+    Err(Error::from_hresult(E_FAIL))
+}
+
+fn vpn_profiles() -> Vec<Vpn> {
+    use std::os::windows::process::CommandExt;
+    let script = r#"
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $profiles = @(Get-VpnConnection -ErrorAction SilentlyContinue) + @(Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue)
+        foreach ($vpn in $profiles) { "$($vpn.ConnectionStatus)|$($vpn.Name)" }
+    "#;
+    let Ok(output) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (status, name) = line.split_once('|')?;
+            Some(Vpn { name: name.to_owned(), connected: status == "Connected" })
+        })
+        .collect()
+}
+
+fn switch_vpn(name: &str, disconnect: bool) {
+    use std::os::windows::process::CommandExt;
+    let profiles = vpn_profiles();
+    if !profiles.iter().any(|vpn| vpn.name == name && vpn.connected == disconnect) {
+        return;
+    }
+    for Vpn { name: profile, connected: on, .. } in &profiles {
+        if *on && (!disconnect || profile == name) {
+            let result = std::process::Command::new("rasdial.exe")
+                .args([profile, "/disconnect"])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .status();
+            if !result.is_ok_and(|status| status.success()) {
+                return;
+            }
+        }
+    }
+    if disconnect {
+        return;
+    }
+    // Windows can still report the previous connection after rasdial exits.
+    for _ in 0..5 {
+        let current = vpn_profiles();
+        if !current.iter().any(|vpn| vpn.name == name) {
+            return;
+        }
+        if current.iter().all(|vpn| !vpn.connected) {
+            let _ = std::process::Command::new("rasphone.exe").args(["-d", name]).status();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 pub fn start(post: Post<Net>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
@@ -352,11 +436,27 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         let mut net = Net::default();
         let mut pending: Option<Scan> = None;
         let mut last = None;
+        let mut checking_vpn = false;
+        let mut pending_vpn = None;
         let mut cmd = Cmd::Refresh;
         loop {
             let scan = matches!(cmd, Cmd::Scan);
             let devices = matches!(cmd, Cmd::Devices);
             match cmd {
+                Cmd::Refresh if !checking_vpn => {
+                    checking_vpn = true;
+                    let sender = own.clone();
+                    crate::util::thread("vpn", move || {
+                        let _ = sender.send(Cmd::VpnStatus(vpn_profiles()));
+                    });
+                }
+                Cmd::VpnStatus(profiles) => {
+                    checking_vpn = false;
+                    net.vpn = profiles;
+                }
+                Cmd::ToggleVpn(name, connected) => {
+                    pending_vpn = Some((name, connected));
+                }
                 Cmd::Scanned(until) => {
                     // An answer can arrive just after its timeout, even during another scan.
                     if let Some(done) = pending.take_if(|s| s.notice.until == until) {
@@ -396,6 +496,16 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                     }
                 },
                 _ => {}
+            }
+            if !checking_vpn {
+                if let Some((name, disconnect)) = pending_vpn.take() {
+                    checking_vpn = true;
+                    let sender = own.clone();
+                    crate::util::thread("vpn-toggle", move || {
+                        switch_vpn(&name, disconnect);
+                        let _ = sender.send(Cmd::VpnStatus(vpn_profiles()));
+                    });
+                }
             }
             status(&mut net);
             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
