@@ -333,6 +333,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
                 f.gap(8.0);
+                if st.net.vpn.iter().any(|v| v.connected) || st.net.happ.connected {
+                    f.icon(g::SHIELD, 14.0, c.accent);
+                    f.gap(8.0);
+                }
                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
                 if let Some(b) = &st.battery {
                     f.gap(8.0);

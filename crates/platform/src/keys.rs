@@ -2,7 +2,7 @@
 //! rest of the program does, typing stays immediate.
 use crate::Post;
 use smooth_core::touchpad;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME, LOCALE_SLOCALIZEDDISPLAYNAME};
@@ -21,6 +21,8 @@ pub enum Key {
     WinX,
     /// Keyboard layout was switched (Win+Space or Alt+Shift).
     LangSwitch,
+    /// Windows switched the layout itself (Alt+Shift); the bar only needs to show it.
+    LangChanged,
     /// Win+N: the notifications in the home panel.
     Notifications,
     Tray,
@@ -340,6 +342,8 @@ fn gesture(vk: u32) -> Option<Key> {
 
 thread_local! {
     static STATE: RefCell<(Machine, Option<Post<Key>>)> = RefCell::new((Machine::default(), None));
+    /// Layout the shell was last told about; Windows handles Alt+Shift without telling anyone.
+    static LAST_HKL: Cell<Option<isize>> = const { Cell::new(None) };
 }
 
 const OURS: usize = 0x534d_4f4f;
@@ -515,6 +519,16 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                             SWITCHING.store(true, Relaxed);
                         }
                         p(key);
+                    }
+                    if !matches!(v.key, Some(Key::LangSwitch)) {
+                        let hkl = active_hkl();
+                        let changed = LAST_HKL.get().is_some_and(|old| old != hkl);
+                        LAST_HKL.set(Some(hkl));
+                        if changed {
+                            if let Some(p) = post.as_ref() {
+                                p(Key::LangChanged);
+                            }
+                        }
                     }
                     v
                 });

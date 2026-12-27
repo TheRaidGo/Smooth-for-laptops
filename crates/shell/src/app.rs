@@ -2165,7 +2165,7 @@ impl App {
         self.cancel(Tick::TrayMenu);
     }
 
-    fn refresh_kbd(&mut self) {
+    pub fn refresh_kbd(&mut self) {
         let now = smooth_platform::keys::keyboard_lang();
         if self.st.kbd_lang != now {
             self.st.kbd_lang = now;

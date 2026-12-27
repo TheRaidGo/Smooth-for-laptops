@@ -626,11 +626,12 @@ impl State {
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
         let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
         let own: Vec<_> = all.iter().copied().filter(|w| w.monitor == monitor).collect();
-        if own.is_empty() || !self.own_only(monitor) {
-            all
-        } else {
-            own
+        let mut list = if own.is_empty() || !self.own_only(monitor) { all } else { own };
+        // Browser picture-in-picture and other always-on-top helpers are not the app's main window.
+        if list.iter().any(|w| !w.topmost) {
+            list.retain(|w| !w.topmost);
         }
+        list
     }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
@@ -710,7 +711,7 @@ mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         st.main = 1;
         for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
-            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
+            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor, topmost: false });
             st.owner.insert(hwnd, id.into());
         }
         let task = |id: &str, windows: &[isize], pinned| Task { id: id.into(), windows: windows.to_vec(), pinned };

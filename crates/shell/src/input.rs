@@ -1244,6 +1244,7 @@ impl App {
                     self.after(Tick::Windows, 60);
                 }
             }
+            Key::LangChanged => self.refresh_kbd(),
             Key::Notifications => {
                 if self.panel() == Some(&What::Home) && self.st.tab != Tab::Notes {
                     self.set_field(None);
