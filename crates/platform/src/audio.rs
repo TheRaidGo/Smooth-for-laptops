@@ -336,7 +336,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
 
-/// Listen to what `app` plays and report how much each band moves, about 30 times a second. `app` is the name the
+/// Listen to what `app` plays and report how much each band moves, about 25 times a second. `app` is the name the
 /// player has in the media controls.
 /// Only the levels leave this function; the sound itself is thrown away.
 pub fn listen(app: String, post: Post<[f32; BANDS]>) {
@@ -415,7 +415,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
         let mut at = 0;
         let mut dance = Dance::default();
         while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(33));
+            std::thread::sleep(Duration::from_millis(40));
             if LISTENING.load(Relaxed) != me {
                 break;
             }

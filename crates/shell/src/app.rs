@@ -513,9 +513,46 @@ impl App {
         crate::uia::publish(self);
     }
 
+    /// Running on the battery, not only on Windows' battery saver.
+    fn on_battery(&self) -> bool {
+        self.st.battery.is_some_and(|b| !b.plugged)
+    }
+    /// The bar is actually on a screen right now.
+    fn bar_visible(&self) -> bool {
+        self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here)
+    }
+    /// Background work that keeps the radio or disk awake can wait longer on battery and in saving mode.
+    fn background_ms(&self, ms: u64) -> u64 {
+        if self.st.saving() {
+            ms.saturating_mul(4)
+        } else if self.on_battery() {
+            ms.saturating_mul(2)
+        } else {
+            ms
+        }
+    }
+    /// Rearm the periodic looks after the screen, lock, or a game let them pause.
+    fn wake_timers(&mut self) {
+        self.after(Tick::Minute, 0);
+        self.after(Tick::Look, 0);
+        self.power();
+        if self.st.cfg.alerts.agents != Agents::Off {
+            self.after(Tick::Agents, 0);
+        }
+        self.after(Tick::Limits, 0);
+        if self.st.cfg.bar.device_batteries {
+            self.after(Tick::Devices, 0);
+        }
+        for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
+            if self.waiting(t) {
+                self.after(t, 0);
+            }
+        }
+    }
+
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
-        let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+        let bar = self.bar_visible();
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
@@ -532,6 +569,8 @@ impl App {
                     1000
                 } else if self.st.saving() {
                     5000
+                } else if self.on_battery() {
+                    3000
                 } else {
                     2000
                 },
@@ -581,13 +620,14 @@ impl App {
                     self.refresh_power_choices();
                 }
             }
-            Tick::Minute => {
+            Tick::Minute if self.visible => {
                 self.st.now = util::local_now();
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
             }
+            Tick::Minute => {}
             Tick::Second => {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
@@ -650,10 +690,11 @@ impl App {
                 }
             }
             Tick::Haul => self.haul(),
-            Tick::Look => {
+            Tick::Look if self.visible => {
                 self.look_around();
-                self.after(Tick::Look, 2000);
+                self.after(Tick::Look, if self.st.saving() { 8000 } else if self.on_battery() { 4000 } else { 2000 });
             }
+            Tick::Look => {}
             Tick::Cover => taskbar::cover(),
             Tick::CoverAgain => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
@@ -702,44 +743,67 @@ impl App {
             }
             Tick::Weather => {
                 if let Some(t) = &self.st.cfg.weather.town {
-                    jobs::weather(&self.link, t);
-                    self.after(Tick::Weather, 30 * 60_000);
+                    if self.visible {
+                        jobs::weather(&self.link, t);
+                        self.after(Tick::Weather, self.background_ms(30 * 60_000));
+                    } else {
+                        self.after(Tick::Weather, 10 * 60_000);
+                    }
                 }
             }
             Tick::Calendars => {
                 let urls = self.st.cfg.feeds.calendars.clone();
                 if !urls.is_empty() {
-                    jobs::calendars(&self.link, urls);
-                    self.after(Tick::Calendars, 30 * 60_000);
+                    if self.visible {
+                        jobs::calendars(&self.link, urls);
+                        self.after(Tick::Calendars, self.background_ms(30 * 60_000));
+                    } else {
+                        self.after(Tick::Calendars, 10 * 60_000);
+                    }
                 }
             }
             Tick::Github => {
                 if !self.st.cfg.feeds.github.is_empty() {
-                    jobs::github(&self.link, &self.st.cfg.feeds.github);
-                    self.after(Tick::Github, 60 * 60_000);
+                    if self.visible {
+                        jobs::github(&self.link, &self.st.cfg.feeds.github);
+                        self.after(Tick::Github, self.background_ms(60 * 60_000));
+                    } else {
+                        self.after(Tick::Github, 10 * 60_000);
+                    }
                 }
             }
             Tick::Limits => {
-                jobs::limits(&self.link, &self.st.cfg.ai);
-                self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
+                let ai = self.st.cfg.bar.order.contains(&Island::Ai);
+                let widget = matches!(self.panel(), Some(What::Widget(Island::Ai)));
+                if self.visible && !self.game {
+                    if ai || widget {
+                        jobs::limits(&self.link, &self.st.cfg.ai);
+                    }
+                    let base = if ai { 60_000 } else { 600_000 };
+                    self.after(Tick::Limits, self.background_ms(base));
+                }
             }
             Tick::Devices if self.st.cfg.bar.device_batteries => {
-                if self.visible {
+                if self.visible && !self.game {
                     jobs::devices(&self.link);
+                    let ms = if self.st.saving() || self.on_battery() { 300_000 } else { 120_000 };
+                    self.after(Tick::Devices, ms);
                 }
-                self.after(Tick::Devices, 60_000);
             }
             Tick::Devices => {
                 (self.levels, self.low, self.st.devices) = Default::default();
                 self.dirty |= topic::POWER;
             }
             Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
-                let now = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::stamp(&r));
-                if now != self.agents_at {
-                    self.agents_at = now;
-                    jobs::agents(&self.link);
+                if self.visible && !self.game {
+                    let now = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::stamp(&r));
+                    if now != self.agents_at {
+                        self.agents_at = now;
+                        jobs::agents(&self.link);
+                    }
+                    let ms = if self.st.saving() { 8000 } else if self.on_battery() { 4000 } else { 2000 };
+                    self.after(Tick::Agents, ms);
                 }
-                self.after(Tick::Agents, 2000);
             }
             Tick::Agents => {
                 (self.agents_at, self.st.agents) = (None, None);
@@ -747,8 +811,12 @@ impl App {
             }
             Tick::Update => {
                 if self.st.cfg.general.updates && !self.st.update.busy() {
-                    crate::update::look(&self.link);
-                    self.after(Tick::Update, LOOK);
+                    if self.visible {
+                        crate::update::look(&self.link);
+                        self.after(Tick::Update, self.background_ms(LOOK));
+                    } else {
+                        self.after(Tick::Update, 10 * 60_000);
+                    }
                 }
             }
             Tick::Clean if self.st.update.busy() => {}
@@ -845,12 +913,13 @@ impl App {
             Ev::Resumed => {
                 self.woke = true;
                 self.after(Tick::Display, 800);
-                self.after(Tick::Minute, 0);
+                self.wake_timers();
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
-                    self.later(t, 8000);
+                    if self.waiting(t) {
+                        self.later(t, 8000);
+                    }
                 }
                 let _ = self.to.net.send(net::Cmd::Refresh);
-                self.power();
                 self.refresh_power();
             }
             Ev::Visible(on) => {
@@ -861,7 +930,14 @@ impl App {
                 if on && !was {
                     self.woke = true;
                     self.after(Tick::Display, 600);
+                    self.wake_timers();
+                } else if !on && was {
+                    // Nothing on screen is seen while the display is off or the session is locked.
+                    for t in [Tick::Minute, Tick::Second, Tick::Look, Tick::Agents, Tick::Limits, Tick::Devices] {
+                        self.cancel(t);
+                    }
                 }
+                self.demand();
             }
             Ev::Power => {
                 if self.power() {
@@ -1584,6 +1660,9 @@ impl App {
 
     /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
     pub fn look_around(&mut self) {
+        if !self.visible {
+            return;
+        }
         let foreground = wins::foreground();
         // Start takes focus from the game. Keep checking the window it will return to.
         let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
@@ -1617,6 +1696,7 @@ impl App {
                 self.take_keys();
             } else {
                 self.take_over();
+                self.wake_timers();
             }
             for s in &self.screens {
                 s.vanish(game);

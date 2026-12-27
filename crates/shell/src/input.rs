@@ -699,7 +699,7 @@ impl App {
                         self.moved(h, sx, sy);
                     }
                     Step::Follow => self.moved(h, sx, sy),
-                    Step::Scroll(by) => self.pan(n, on, by),
+                    Step::Scroll(by) => self.pan(n, on, by, false),
                 }
             }
             Touch::Up => {
@@ -720,7 +720,7 @@ impl App {
                         self.release(h, Button::Left, sx, sy);
                         self.gone(h);
                     }
-                    Lift::Glide(by) => self.pan(n, on, by),
+                    Lift::Glide(by) => self.pan(n, on, by, true),
                 }
             }
         }
@@ -771,11 +771,15 @@ impl App {
             self.point(n, None);
         }
     }
-    fn pan(&mut self, n: usize, on: Option<(Slot, Option<Place>)>, by: f32) {
+    fn pan(&mut self, n: usize, on: Option<(Slot, Option<Place>)>, by: f32, coast: bool) {
         let Some((slot, _)) = on else { return };
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
             let what = s.what.clone();
-            s.page.scroll_by(cx, &what, by)
+            if coast {
+                s.page.glide_by(cx, &what, by)
+            } else {
+                s.page.scroll_by(cx, &what, by)
+            }
         });
     }
 

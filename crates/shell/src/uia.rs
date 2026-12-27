@@ -103,6 +103,11 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
 
 /// Copy what is shown now.
 pub fn publish(a: &App) {
+    // Building the whole tree on every repaint wakes the CPU for nobody when no screen reader is attached.
+    // Keep the first snapshot so a reader that appears later still finds the provider, and refresh once it listens.
+    if !listening() && SNAPS.with_borrow(|s| !s.is_empty()) {
+        return;
+    }
     let all = a.screens.iter().map(|s| {
         let mut out = Snap { origin: (s.m.x, s.m.y), ..Default::default() };
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(s.bar.iter().map(|b| Slot::Bar(b.0)));

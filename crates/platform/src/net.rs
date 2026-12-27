@@ -4,6 +4,7 @@ use smooth_core::devices::Kind;
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -420,16 +421,90 @@ pub fn open_vpn(name: &str) -> Result<()> {
     edit_vpn(name)
 }
 
-fn happ_command(action: &str) {
+static HAPP_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Happ only honours this for `--autostart`; Smooth passes that so the window stays out of the way.
+fn happ_start_minimized() {
+    let _ = crate::util::reg_set_text(
+        windows::Win32::System::Registry::HKEY_CURRENT_USER,
+        r"Software\Happ\OrganizationDefaults\Preferences\AdvancedSettings",
+        "startMinimized",
+        "true",
+    );
+}
+
+fn happ_command(action: &str, autostart: bool) -> bool {
     let uri = format!("happ://{action}");
     if let Some(exe) = happ_exe() {
         use std::os::windows::process::CommandExt;
-        // `--autostart` keeps Happ in the tray; an already running copy gets the link.
-        if std::process::Command::new(exe).arg("--autostart").arg(&uri).creation_flags(0x08000000).spawn().is_ok() {
-            return;
+        let mut command = std::process::Command::new(exe);
+        if autostart {
+            command.arg("--autostart");
+        }
+        if command.arg(&uri).creation_flags(0x08000000).spawn().is_ok() {
+            return true;
         }
     }
-    let _ = crate::util::open(&uri);
+    crate::util::open(&uri)
+}
+
+/// Whether the Happ interface process is running, not just its service.
+fn happ_process_running() -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        if snapshot.is_invalid() {
+            return false;
+        }
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("Happ.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        found
+    }
+}
+
+/// Start Happ only when it is needed for a connection, and keep it in the tray.
+fn connect_happ() -> bool {
+    let running = happ_process_running();
+    if !running {
+        happ_start_minimized();
+        if !happ_command("connect", true) {
+            return false;
+        }
+        HAPP_STARTED.store(true, Ordering::Relaxed);
+    } else if !happ_command("connect", false) {
+        return false;
+    }
+    let on = wait_happ(true);
+    if !on && HAPP_STARTED.swap(false, Ordering::Relaxed) {
+        let _ = happ_command("close", false);
+    }
+    on
+}
+
+fn disconnect_happ() -> bool {
+    if !happ_process_running() {
+        HAPP_STARTED.store(false, Ordering::Relaxed);
+        return true;
+    }
+    let _ = happ_command("disconnect", false);
+    let off = wait_happ(false);
+    if off && HAPP_STARTED.swap(false, Ordering::Relaxed) {
+        let _ = happ_command("close", false);
+    }
+    off
 }
 
 fn happ_pipe_path() -> Option<String> {
@@ -574,8 +649,7 @@ fn switch_vpn(name: &str, disconnect: bool) {
     }
     if target.happ {
         if disconnect {
-            happ_command("disconnect");
-            let _ = wait_happ(false);
+            let _ = disconnect_happ();
             return;
         }
         for profile in profiles.iter().filter(|vpn| !vpn.happ && vpn.connected) {
@@ -583,8 +657,7 @@ fn switch_vpn(name: &str, disconnect: bool) {
                 return;
             }
         }
-        happ_command("connect");
-        let _ = wait_happ(true);
+        let _ = connect_happ();
         return;
     }
     if disconnect {
@@ -592,8 +665,7 @@ fn switch_vpn(name: &str, disconnect: bool) {
         return;
     }
     if profiles.iter().any(|vpn| vpn.happ && vpn.connected) {
-        happ_command("disconnect");
-        let _ = wait_happ(false);
+        disconnect_happ();
     }
     for profile in profiles.iter().filter(|vpn| !vpn.happ && vpn.connected && vpn.name != name) {
         if !disconnect_windows(&profile.name) {
@@ -639,20 +711,26 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         let mut last = None;
         let mut checking_vpn = false;
         let mut pending_vpn = None;
+        let mut vpn_at: Option<Instant> = None;
         let mut cmd = Cmd::Refresh;
         loop {
             let scan = matches!(cmd, Cmd::Scan);
             let devices = matches!(cmd, Cmd::Devices);
             match cmd {
                 Cmd::Refresh if !checking_vpn => {
-                    checking_vpn = true;
-                    let sender = own.clone();
-                    crate::util::thread("vpn", move || {
-                        let _ = sender.send(Cmd::VpnStatus(vpn_profiles()));
-                    });
+                    // Enumerating VPN profiles starts PowerShell and probes Happ; it is not urgent.
+                    if vpn_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+                        checking_vpn = true;
+                        vpn_at = Some(Instant::now());
+                        let sender = own.clone();
+                        crate::util::thread("vpn", move || {
+                            let _ = sender.send(Cmd::VpnStatus(vpn_profiles()));
+                        });
+                    }
                 }
                 Cmd::VpnStatus(profiles) => {
                     checking_vpn = false;
+                    vpn_at = Some(Instant::now());
                     net.vpn = profiles;
                 }
                 Cmd::ToggleVpn(name, connected) => {

@@ -7,9 +7,9 @@ pub const HOLD: Duration = Duration::from_millis(500);
 /// Travel that is still a tap, in units of the interface.
 const TREMBLE: f32 = 10.0;
 /// How long a page goes on after a finger has pushed it away.
-const GLIDE: f32 = 0.22;
+const GLIDE: f32 = 0.28;
 /// The furthest it goes on.
-const FURTHEST: f32 = 900.0;
+const FURTHEST: f32 = 1200.0;
 /// A finger that has rested this long before it lifts has stopped the page.
 const STOPPED: Duration = Duration::from_millis(80);
 

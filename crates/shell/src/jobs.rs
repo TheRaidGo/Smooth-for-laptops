@@ -15,7 +15,7 @@ use smooth_platform::Post;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -228,10 +228,22 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
     tx
 }
 
-/// Ask the wireless devices about their batteries.
+/// Ask the wireless devices about their batteries. One worker stays asleep between asks.
 pub fn devices(link: &Link) {
-    let link = link.clone();
-    thread("devices", move || link.send(Msg::Devices(os::devices::read())));
+    static DEVICES: OnceLock<Sender<Link>> = OnceLock::new();
+    let tx = DEVICES.get_or_init(|| {
+        let (tx, rx) = channel::<Link>();
+        thread("devices", move || {
+            while let Ok(mut link) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    link = newer;
+                }
+                link.send(Msg::Devices(os::devices::read()));
+            }
+        });
+        tx
+    });
+    let _ = tx.send(link.clone());
 }
 
 static APPS: AtomicU64 = AtomicU64::new(0);
@@ -407,59 +419,83 @@ fn t3_files() -> Option<Vec<PathBuf>> {
     Some(v)
 }
 pub fn agents(link: &Link) {
-    let link = link.clone();
-    thread("agents", move || {
-        let rows = os::agents::root().and_then(|r| os::agents::read(&r));
-        link.send(Msg::Agents(rows.map(|r| smooth_core::agents::agents(&r))));
+    static AGENTS: OnceLock<Sender<Link>> = OnceLock::new();
+    let tx = AGENTS.get_or_init(|| {
+        let (tx, rx) = channel::<Link>();
+        thread("agents", move || {
+            while let Ok(mut link) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    link = newer;
+                }
+                let rows = os::agents::root().and_then(|r| os::agents::read(&r));
+                link.send(Msg::Agents(rows.map(|r| smooth_core::agents::agents(&r))));
+            }
+        });
+        tx
     });
+    let _ = tx.send(link.clone());
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
 pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
-    let (link, cfg) = (link.clone(), cfg.clone());
-    thread("limits", move || {
-        let f = claude_file();
-        let app = claude_app_file();
-        let claude = app.is_some();
-        let mut all = vec![];
-        if cfg.claude {
-            all.extend(std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)));
-            all.extend(app.and_then(claude_app));
-        }
-        let home = cfg.codex.then(codex_home).flatten();
-        let codex_since = home.as_ref().and_then(|p| age(&p.join("auth.json")));
-        if let Some(home) = &home {
-            all.extend(codex(home.join("sessions"), codex_since));
-        }
-        let files = t3_files();
-        let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
-        // It reads all accounts together, so one that stayed behind was removed there.
-        let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
-        t3.retain(|p| p.seen > newest - 86400);
-        let mut found = Found { codex_since, t3: files.map(|_| t3.len()), claude, own: vec![] };
-        if cfg.t3 {
-            all.extend(t3);
-        }
-        for s in &cfg.sources {
-            let own = match s.starts_with("https://") {
-                true => usage::own(&fetched(s), s, os::util::now()),
-                false => std::fs::read_to_string(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
-            };
-            found.own.push(own.len());
-            all.extend(own);
-        }
-        all = usage::merge(all);
-        // Claude and Codex first, accounts of one service together.
-        let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
-        all.sort_by_key(|p| match p.id.as_str() {
-            "claude" => 0,
-            "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+    static LIMITS: OnceLock<Sender<(Link, smooth_core::config::Ai)>> = OnceLock::new();
+    let tx = LIMITS.get_or_init(|| {
+        let (tx, rx) = channel::<(Link, smooth_core::config::Ai)>();
+        thread("limits", move || {
+            while let Ok((mut link, mut cfg)) = rx.recv() {
+                while let Ok((newer_link, newer_cfg)) = rx.try_recv() {
+                    link = newer_link;
+                    cfg = newer_cfg;
+                }
+                run_limits(&link, &cfg);
+            }
         });
-        // A slow custom source may have kept this worker alive across an account switch.
-        if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
-            link.send(Msg::Limits(all, found));
-        }
+        tx
     });
+    let _ = tx.send((link.clone(), cfg.clone()));
+}
+fn run_limits(link: &Link, cfg: &smooth_core::config::Ai) {
+    let f = claude_file();
+    let app = claude_app_file();
+    let claude = app.is_some();
+    let mut all = vec![];
+    if cfg.claude {
+        all.extend(std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)));
+        all.extend(app.and_then(claude_app));
+    }
+    let home = cfg.codex.then(codex_home).flatten();
+    let codex_since = home.as_ref().and_then(|p| age(&p.join("auth.json")));
+    if let Some(home) = &home {
+        all.extend(codex(home.join("sessions"), codex_since));
+    }
+    let files = t3_files();
+    let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
+    // It reads all accounts together, so one that stayed behind was removed there.
+    let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
+    t3.retain(|p| p.seen > newest - 86400);
+    let mut found = Found { codex_since, t3: files.map(|_| t3.len()), claude, own: vec![] };
+    if cfg.t3 {
+        all.extend(t3);
+    }
+    for s in &cfg.sources {
+        let own = match s.starts_with("https://") {
+            true => usage::own(&fetched(s), s, os::util::now()),
+            false => std::fs::read_to_string(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
+        };
+        found.own.push(own.len());
+        all.extend(own);
+    }
+    all = usage::merge(all);
+    // Claude and Codex first, accounts of one service together.
+    let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
+    all.sort_by_key(|p| match p.id.as_str() {
+        "claude" => 0,
+        "codex" => 1,
+        _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+    });
+    // A slow custom source may have kept this worker alive across an account switch.
+    if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
+        link.send(Msg::Limits(all, found));
+    }
 }
 /// A page, asked for at most every five minutes.
 fn fetched(url: &str) -> String {

@@ -799,8 +799,15 @@ impl Page {
         b.go(cx, w, before + by, spring)?;
         Ok(b.scroll != before)
     }
-    /// Scroll by logical pixels, as a finger drag does.
+    /// A finger drags the page: follow it directly, without a spring in between.
     pub fn scroll_by(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
+        let Some(b) = self.body.as_mut().filter(|b| b.limit() > 0.0) else { return Ok(false) };
+        let before = b.scroll;
+        b.go(cx, w, before + by, None)?;
+        Ok(b.scroll != before)
+    }
+    /// The finger lifted; let the page coast to where its speed takes it.
+    pub fn glide_by(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
         let Some(b) = self.body.as_mut().filter(|b| b.limit() > 0.0) else { return Ok(false) };
         let before = b.scroll;
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
