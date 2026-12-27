@@ -448,22 +448,21 @@ fn happ_command(action: &str, autostart: bool) -> bool {
     crate::util::open(&uri)
 }
 
-/// Whether the Happ interface process is running, not just its service.
-fn happ_process_running() -> bool {
+/// The interface processes of Happ, not just its service.
+fn happ_pids() -> Vec<u32> {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut pids = Vec::new();
     unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return pids };
         if snapshot.is_invalid() {
-            return false;
+            return pids;
         }
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut found = false;
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
                 if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("Happ.exe") {
-                    found = true;
-                    break;
+                    pids.push(entry.th32ProcessID);
                 }
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;
@@ -471,8 +470,27 @@ fn happ_process_running() -> bool {
             }
         }
         let _ = CloseHandle(snapshot);
-        found
     }
+    pids
+}
+
+fn happ_process_running() -> bool {
+    !happ_pids().is_empty()
+}
+
+/// Closing a deep link would show the window; ending our own process lets `happd` tear the tunnel down quietly.
+fn stop_happ_process() -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let mut stopped = false;
+    for pid in happ_pids() {
+        unsafe {
+            if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                stopped |= TerminateProcess(process, 0).is_ok();
+                let _ = CloseHandle(process);
+            }
+        }
+    }
+    stopped
 }
 
 /// Start Happ only when it is needed for a connection, and keep it in the tray.
@@ -489,22 +507,22 @@ fn connect_happ() -> bool {
     }
     let on = wait_happ(true);
     if !on && HAPP_STARTED.swap(false, Ordering::Relaxed) {
-        let _ = happ_command("close", false);
+        let _ = stop_happ_process();
     }
     on
 }
 
 fn disconnect_happ() -> bool {
+    let ours = HAPP_STARTED.swap(false, Ordering::Relaxed);
     if !happ_process_running() {
-        HAPP_STARTED.store(false, Ordering::Relaxed);
         return true;
     }
-    let _ = happ_command("disconnect", false);
-    let off = wait_happ(false);
-    if off && HAPP_STARTED.swap(false, Ordering::Relaxed) {
-        let _ = happ_command("close", false);
+    if ours {
+        let _ = stop_happ_process();
+        return wait_happ(false);
     }
-    off
+    let _ = happ_command("disconnect", false);
+    wait_happ(false)
 }
 
 fn happ_pipe_path() -> Option<String> {
