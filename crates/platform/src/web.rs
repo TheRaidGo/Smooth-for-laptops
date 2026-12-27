@@ -24,8 +24,13 @@ impl Drop for Handle {
 
 const LIMIT: usize = 8 << 20;
 
+const AGENT: &str = concat!("Smooth/", env!("CARGO_PKG_VERSION"));
+
 pub fn get(url: &str) -> Result<String> {
-    fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
+    get_with_agent(url, AGENT)
+}
+pub fn get_with_agent(url: &str, agent: &str) -> Result<String> {
+    fetch_with_agent(url, agent, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 /// The server has answered that there is no such thing.
 pub fn missing(e: &Error) -> bool {
@@ -36,7 +41,11 @@ fn status(code: u32) -> HRESULT {
 }
 
 /// Not more than about `limit` bytes. `so_far` hears how many there are.
-pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+pub fn fetch(url: &str, limit: usize, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    fetch_with_agent(url, AGENT, limit, so_far)
+}
+
+fn fetch_with_agent(url: &str, agent: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
     unsafe {
         let wide: Vec<u16> = url.encode_utf16().collect();
         // A length of 0 tells WinHTTP to look for a terminating NUL, which wide does not have.
@@ -53,7 +62,7 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         // SAFETY: the host pointer lies inside wide, which outlives this block.
         let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
-        let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
+        let agent = HSTRING::from(agent);
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
         // No compression: with it, reading fails on some machines, and the documents are small.

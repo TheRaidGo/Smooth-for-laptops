@@ -196,6 +196,9 @@ pub struct Look {
     pub theme_windows: bool,
     /// Keep Windows' app mode (File Explorer, file pickers) in sync with a chosen Light or Dark theme.
     pub sync_windows_theme: bool,
+    /// One-time migration that turned Windows theme syncing on for older configurations.
+    #[serde(default)]
+    pub sync_theme_added: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -366,7 +369,8 @@ impl Default for Look {
             album_colour: true,
             saving: Saving::Auto,
             theme_windows: false,
-            sync_windows_theme: false,
+            sync_windows_theme: true,
+            sync_theme_added: true,
         }
     }
 }
@@ -500,6 +504,10 @@ impl Config {
             if !self.bar.order.contains(&Island::ShowDesktop) {
                 self.bar.order.push(Island::ShowDesktop);
             }
+        }
+        if !self.look.sync_theme_added {
+            self.look.sync_theme_added = true;
+            self.look.sync_windows_theme = true;
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };

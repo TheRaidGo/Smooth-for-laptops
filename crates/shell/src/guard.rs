@@ -1,6 +1,6 @@
 //! A second, tiny process that waits for the first one to end. However that happens, the
 //! Windows taskbar comes back.
-use smooth_platform::{taskbar, theme, touchpad, util};
+use smooth_platform::{happ, taskbar, theme, touchpad, util};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
@@ -30,6 +30,7 @@ pub fn detach(pid: u32) {
 pub fn watch(pid: u32) {
     let code = unsafe {
         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            happ::restore();
             touchpad::restore();
             taskbar::restore();
             return theme::restore();
@@ -48,6 +49,7 @@ pub fn watch(pid: u32) {
         taskbar::restore();
         theme::restore();
         touchpad::restore();
+        happ::restore();
     }
     let second = Duration::from_secs(1);
     std::thread::sleep(second * 2);

@@ -1956,8 +1956,12 @@ impl App {
                         self.forget_password();
                         self.after(Tick::Rescan, 0);
                     }
-                    Quick::Main | Quick::Vpn => {
+                    Quick::Main => {
                         let _ = self.to.net.send(net::Cmd::Refresh);
+                    }
+                    Quick::Vpn => {
+                        let _ = self.to.net.send(net::Cmd::Refresh);
+                        let _ = self.to.net.send(net::Cmd::HappRefresh);
                     }
                     _ => {}
                 }
@@ -2481,6 +2485,7 @@ impl App {
         self.screen_time();
         self.save();
         audio::stop_listening();
+        smooth_platform::happ::restore();
         touchpad::give_back();
         keys::stop();
         tray::stop();

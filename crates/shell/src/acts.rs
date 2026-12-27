@@ -286,6 +286,12 @@ impl App {
             Act::Vpn(name, connected) => {
                 let _ = self.to.net.send(net::Cmd::ToggleVpn(name, connected));
             }
+            Act::HappServer(id) => {
+                let _ = self.to.net.send(net::Cmd::HappSelect(id));
+            }
+            Act::HappRefresh => {
+                let _ = self.to.net.send(net::Cmd::HappRefresh);
+            }
             Act::Bluetooth(on) => {
                 self.st.net.bluetooth = Some(on);
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));

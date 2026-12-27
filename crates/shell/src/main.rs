@@ -22,7 +22,7 @@ mod update;
 mod views;
 mod win;
 
-use smooth_platform::{taskbar, theme, touchpad, util};
+use smooth_platform::{happ, taskbar, theme, touchpad, util};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
@@ -67,6 +67,7 @@ fn main() {
         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3.min(args.len())..]),
         "--restore" => {
+            happ::restore();
             taskbar::restore();
             theme::restore();
             touchpad::restore();

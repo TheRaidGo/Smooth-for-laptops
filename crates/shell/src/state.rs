@@ -214,6 +214,8 @@ pub enum Act {
     Bluetooth(bool),
     Vpn(String, bool),
     EditVpn(String),
+    HappServer(String),
+    HappRefresh,
     Connect(String, bool),
     Disconnect,
     Output(String),

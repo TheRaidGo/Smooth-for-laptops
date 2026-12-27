@@ -4,7 +4,7 @@ use crate::win::{call, Call};
 use smooth_core::i18n::tr;
 use smooth_core::store::write_atomic;
 use smooth_core::APP;
-use smooth_platform::{apps, taskbar, theme, touchpad, util};
+use smooth_platform::{apps, happ, taskbar, theme, touchpad, util};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -130,6 +130,7 @@ pub fn uninstall() -> Done {
     taskbar::restore();
     theme::restore();
     touchpad::restore();
+    happ::restore();
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
         for f in [earlier_line(), before_us(&claude_settings())] {

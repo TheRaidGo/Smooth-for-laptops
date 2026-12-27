@@ -611,6 +611,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
             os::net::Vpn { name: "Home".into(), connected: false, happ: false },
             os::net::Vpn { name: "Happ".into(), connected: false, happ: true },
         ],
+        happ: Default::default(),
         online: true,
         name: "Lighthouse".into(),
         wireless: true,

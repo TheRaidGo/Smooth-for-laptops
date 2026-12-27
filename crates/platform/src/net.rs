@@ -1,10 +1,8 @@
 //! Connection, Wi-Fi networks, Bluetooth.
+use crate::happ::{self, HappServer, HappState};
 use crate::Post;
 use smooth_core::devices::Kind;
-use std::io::Write;
-use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,10 +13,6 @@ use windows::Devices::Radios::*;
 use windows::Networking::Connectivity::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::WiFi::*;
-use windows::Win32::Storage::FileSystem::ReadFile;
-use windows::Win32::System::Pipes::PeekNamedPipe;
-use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows::Win32::System::Threading::GetCurrentProcessId;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Wifi {
@@ -41,6 +35,7 @@ pub struct Bluetooth {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Net {
     pub vpn: Vec<Vpn>,
+    pub happ: HappState,
     pub online: bool,
     /// Name of the connection; the network's name on Wi-Fi.
     pub name: String,
@@ -63,6 +58,12 @@ pub enum Cmd {
     Refresh,
     ToggleVpn(String, bool),
     VpnStatus(Vec<Vpn>),
+    HappRefresh,
+    HappSelect(String),
+    HappConnect(String),
+    HappDisconnect,
+    HappServers(Vec<HappServer>, Option<String>),
+    HappDone(Option<String>),
     /// Look around for Wi-Fi networks.
     Scan,
     Scanned(Instant),
@@ -401,9 +402,6 @@ fn happ_exe() -> Option<PathBuf> {
     paths.into_iter().find(|p| p.is_file())
 }
 
-fn happ_installed() -> bool {
-    happ_exe().is_some()
-}
 
 pub fn open_vpn(name: &str) -> Result<()> {
     if name == HAPP {
@@ -419,204 +417,6 @@ pub fn open_vpn(name: &str) -> Result<()> {
         return Err(Error::from_hresult(E_FAIL));
     }
     edit_vpn(name)
-}
-
-static HAPP_STARTED: AtomicBool = AtomicBool::new(false);
-
-/// Happ only honours this for `--autostart`; Smooth passes that so the window stays out of the way.
-fn happ_start_minimized() {
-    let _ = crate::util::reg_set_text(
-        windows::Win32::System::Registry::HKEY_CURRENT_USER,
-        r"Software\Happ\OrganizationDefaults\Preferences\AdvancedSettings",
-        "startMinimized",
-        "true",
-    );
-}
-
-fn happ_command(action: &str, autostart: bool) -> bool {
-    let uri = format!("happ://{action}");
-    if let Some(exe) = happ_exe() {
-        use std::os::windows::process::CommandExt;
-        let mut command = std::process::Command::new(exe);
-        if autostart {
-            command.arg("--autostart");
-        }
-        if command.arg(&uri).creation_flags(0x08000000).spawn().is_ok() {
-            return true;
-        }
-    }
-    crate::util::open(&uri)
-}
-
-/// The interface processes of Happ, not just its service.
-fn happ_pids() -> Vec<u32> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-    let mut pids = Vec::new();
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return pids };
-        if snapshot.is_invalid() {
-            return pids;
-        }
-        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
-                if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("Happ.exe") {
-                    pids.push(entry.th32ProcessID);
-                }
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    pids
-}
-
-fn happ_process_running() -> bool {
-    !happ_pids().is_empty()
-}
-
-/// Closing a deep link would show the window; ending our own process lets `happd` tear the tunnel down quietly.
-fn stop_happ_process() -> bool {
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    let mut stopped = false;
-    for pid in happ_pids() {
-        unsafe {
-            if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                stopped |= TerminateProcess(process, 0).is_ok();
-                let _ = CloseHandle(process);
-            }
-        }
-    }
-    stopped
-}
-
-/// Start Happ only when it is needed for a connection, and keep it in the tray.
-fn connect_happ() -> bool {
-    let running = happ_process_running();
-    if !running {
-        happ_start_minimized();
-        if !happ_command("connect", true) {
-            return false;
-        }
-        HAPP_STARTED.store(true, Ordering::Relaxed);
-    } else if !happ_command("connect", false) {
-        return false;
-    }
-    let on = wait_happ(true);
-    if !on && HAPP_STARTED.swap(false, Ordering::Relaxed) {
-        let _ = stop_happ_process();
-    }
-    on
-}
-
-fn disconnect_happ() -> bool {
-    let ours = HAPP_STARTED.swap(false, Ordering::Relaxed);
-    if !happ_process_running() {
-        return true;
-    }
-    if ours {
-        let _ = stop_happ_process();
-        return wait_happ(false);
-    }
-    let _ = happ_command("disconnect", false);
-    wait_happ(false)
-}
-
-fn happ_pipe_path() -> Option<String> {
-    let mut session = 0u32;
-    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session).ok()? };
-    Some(format!(r"\\.\pipe\happd-v2-{session}"))
-}
-
-/// Ask Happ's service whether its tunnel or core process is up.
-fn happ_running() -> bool {
-    let Some(path) = happ_pipe_path() else { return false };
-    let Ok(mut pipe) = std::fs::OpenOptions::new().read(true).write(true).open(path) else { return false };
-    let handle = HANDLE(pipe.as_raw_handle() as _);
-    let requests = [
-        r#"{"action":"client-hello","request-id":"0"}"#,
-        r#"{"action":"list","request-id":"1"}"#,
-        r#"{"action":"tun-status","request-id":"2"}"#,
-        r#"{"action":"wg-status","request-id":"3"}"#,
-    ];
-    for req in requests {
-        let len = req.len() as u32;
-        let mut frame = Vec::with_capacity(4 + req.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(req.as_bytes());
-        if pipe.write_all(&frame).is_err() {
-            return false;
-        }
-    }
-    if pipe.flush().is_err() {
-        return false;
-    }
-    let deadline = Instant::now() + Duration::from_millis(900);
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let (mut list, mut tun, mut wg) = (false, false, false);
-    let (mut got_list, mut got_tun, mut got_wg) = (false, false, false);
-    while Instant::now() < deadline && !(got_list && got_tun && got_wg) {
-        let mut avail = 0u32;
-        if unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) }.is_err() {
-            break;
-        }
-        if avail == 0 {
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-        let want = (avail as usize).min(chunk.len());
-        let mut got = 0u32;
-        if unsafe { ReadFile(handle, Some(&mut chunk[..want]), Some(&mut got), None) }.is_err() || got == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..got as usize]);
-        loop {
-            if buf.len() < 4 {
-                break;
-            }
-            let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-            if len > 1024 * 1024 {
-                return false;
-            }
-            if buf.len() < 4 + len {
-                break;
-            }
-            let text = String::from_utf8_lossy(&buf[4..4 + len]).into_owned();
-            buf.drain(..4 + len);
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-            let Some(id) = v.get("request-id").and_then(|x| x.as_str()) else { continue };
-            match id {
-                "1" => {
-                    got_list = true;
-                    list = v.get("processes").and_then(|x| x.as_array()).is_some_and(|a| !a.is_empty());
-                }
-                "2" => {
-                    got_tun = true;
-                    tun = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
-                }
-                "3" => {
-                    got_wg = true;
-                    wg = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
-                }
-                _ => {}
-            }
-        }
-    }
-    list || tun || wg
-}
-
-fn wait_happ(want: bool) -> bool {
-    for _ in 0..40 {
-        if happ_running() == want {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    false
 }
 
 fn windows_profiles() -> Vec<Vpn> {
@@ -644,10 +444,29 @@ fn windows_profiles() -> Vec<Vpn> {
 
 fn vpn_profiles() -> Vec<Vpn> {
     let mut profiles = windows_profiles();
-    if happ_installed() {
-        profiles.push(Vpn::happ(happ_running()));
+    if happ::installed() {
+        profiles.push(Vpn::happ(happ::connected()));
     }
     profiles
+}
+
+fn sync_happ(net: &mut Net) {
+    net.happ.connected = happ::connected();
+    if let Some(id) = &net.happ.selected {
+        if !net.happ.servers.iter().any(|s| &s.id == id) {
+            net.happ.selected = None;
+        }
+    }
+    if net.happ.selected.is_none() {
+        net.happ.selected = happ::selected()
+            .filter(|id| net.happ.servers.iter().any(|s| &s.id == id))
+            .or_else(|| net.happ.servers.first().map(|s| s.id.clone()));
+    }
+    if let Some(vpn) = net.vpn.iter_mut().find(|v| v.happ) {
+        vpn.connected = net.happ.connected;
+    } else if happ::installed() {
+        net.vpn.push(Vpn::happ(net.happ.connected));
+    }
 }
 
 fn disconnect_windows(name: &str) -> bool {
@@ -667,7 +486,7 @@ fn switch_vpn(name: &str, disconnect: bool) {
     }
     if target.happ {
         if disconnect {
-            let _ = disconnect_happ();
+            let _ = happ::disconnect();
             return;
         }
         for profile in profiles.iter().filter(|vpn| !vpn.happ && vpn.connected) {
@@ -675,7 +494,9 @@ fn switch_vpn(name: &str, disconnect: bool) {
                 return;
             }
         }
-        let _ = connect_happ();
+        if let Some(id) = happ::selected() {
+            let _ = happ::connect(&id);
+        }
         return;
     }
     if disconnect {
@@ -683,7 +504,7 @@ fn switch_vpn(name: &str, disconnect: bool) {
         return;
     }
     if profiles.iter().any(|vpn| vpn.happ && vpn.connected) {
-        disconnect_happ();
+        let _ = happ::disconnect();
     }
     for profile in profiles.iter().filter(|vpn| !vpn.happ && vpn.connected && vpn.name != name) {
         if !disconnect_windows(&profile.name) {
@@ -724,12 +545,17 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 std::mem::forget(r);
             }
         }
+        // A previous Smooth may have crashed while its Xray and system proxy were active.
+        happ::restore();
         let mut net = Net::default();
+        net.happ.servers = happ::cached_servers();
+        sync_happ(&mut net);
         let mut pending: Option<Scan> = None;
         let mut last = None;
         let mut checking_vpn = false;
         let mut pending_vpn = None;
         let mut vpn_at: Option<Instant> = None;
+        let mut happ_busy = false;
         let mut cmd = Cmd::Refresh;
         loop {
             let scan = matches!(cmd, Cmd::Scan);
@@ -750,9 +576,81 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                     checking_vpn = false;
                     vpn_at = Some(Instant::now());
                     net.vpn = profiles;
+                    sync_happ(&mut net);
+                }
+                Cmd::ToggleVpn(name, connected) if name == HAPP => {
+                    let _ = own.send(if connected { Cmd::HappDisconnect } else { Cmd::HappConnect(net.happ.selected.clone().unwrap_or_default()) });
                 }
                 Cmd::ToggleVpn(name, connected) => {
                     pending_vpn = Some((name, connected));
+                }
+                Cmd::HappRefresh if !happ_busy => {
+                    happ_busy = true;
+                    net.happ.busy = true;
+                    net.happ.error = None;
+                    let sender = own.clone();
+                    crate::util::thread("happ", move || {
+                        let (servers, error) = match happ::refresh_servers(1800) {
+                            Ok(servers) => (servers, None),
+                            Err(e) => (happ::cached_servers(), Some(e)),
+                        };
+                        let _ = sender.send(Cmd::HappServers(servers, error));
+                    });
+                }
+                Cmd::HappSelect(id) => {
+                    happ::select(&id);
+                    net.happ.selected = Some(id.clone());
+                    net.happ.error = None;
+                    if net.happ.connected && !happ_busy {
+                        happ_busy = true;
+                        net.happ.busy = true;
+                        let sender = own.clone();
+                        crate::util::thread("happ", move || {
+                            let res = happ::connect(&id);
+                            let _ = sender.send(Cmd::HappDone(res.err()));
+                        });
+                    }
+                }
+                Cmd::HappConnect(id) => {
+                    if !happ_busy {
+                        let id = if id.is_empty() { net.happ.selected.clone().unwrap_or_default() } else { id };
+                        if !id.is_empty() {
+                            happ_busy = true;
+                            net.happ.busy = true;
+                            net.happ.error = None;
+                            net.happ.selected = Some(id.clone());
+                            let sender = own.clone();
+                            crate::util::thread("happ", move || {
+                                let res = happ::connect(&id);
+                                let _ = sender.send(Cmd::HappDone(res.err()));
+                            });
+                        }
+                    }
+                }
+                Cmd::HappDisconnect => {
+                    if !happ_busy {
+                        happ_busy = true;
+                        net.happ.busy = true;
+                        net.happ.error = None;
+                        let sender = own.clone();
+                        crate::util::thread("happ", move || {
+                            let res = happ::disconnect();
+                            let _ = sender.send(Cmd::HappDone(res.err()));
+                        });
+                    }
+                }
+                Cmd::HappServers(servers, error) => {
+                    happ_busy = false;
+                    net.happ.busy = false;
+                    net.happ.servers = servers;
+                    net.happ.error = error;
+                    sync_happ(&mut net);
+                }
+                Cmd::HappDone(error) => {
+                    happ_busy = false;
+                    net.happ.busy = false;
+                    net.happ.error = error;
+                    sync_happ(&mut net);
                 }
                 Cmd::Scanned(until) => {
                     // An answer can arrive just after its timeout, even during another scan.
@@ -821,6 +719,7 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
             if devices {
                 net.devices = if net.bluetooth == Some(true) { paired() } else { vec![] };
             }
+            sync_happ(&mut net);
             if last.as_ref() != Some(&net) {
                 last = Some(net.clone());
                 post(net.clone());
